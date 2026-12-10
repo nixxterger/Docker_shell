@@ -2,9 +2,10 @@
 
 ## 1.4.0 — 2026-12-10
 
-Bug-fix release after a full review of code and docs. Update with
-`bash setup.sh`; existing override files are taken over automatically
-(see "Upgrading from 1.3 or older" in the README).
+Bug-fix release after a full review of code and docs, and an independent
+counter-review of the fixes. Update with `bash setup.sh`, then read
+"Upgrading from 1.3 or older" in the README: where the tool cannot tell
+what an older version left behind, it asks.
 
 ### Fixed
 
@@ -27,6 +28,40 @@ Bug-fix release after a full review of code and docs. Update with
   "Hidden". Paths are resolved by Compose itself now
   (`docker compose config`), with the running container's mounts as a
   fallback.
+- **The override that was written was not always the one Compose loads.**
+  Compose uses the first of `compose.override.yml`,
+  `compose.override.yaml`, `docker-compose.override.yml`,
+  `docker-compose.override.yaml` — whatever the main file is called. With
+  `compose.yaml` next to `compose.override.yml` the tool wrote a second
+  file that Compose ignored: the panel said "Hidden", the folder stayed
+  writable. The file Compose loads is the one that is read and written
+  now; a folder with several override files is refused.
+- **The project was not addressed the way it runs.** Changes were applied
+  with a bare `docker compose up -d`: a project started under another name
+  (`-p`) got a second set of containers, an `--env-file` was dropped, and
+  running services of a profile never received the change. Project name,
+  env file and profiles are taken from the running containers now.
+  Projects started with other compose files (`-f`) are refused before
+  anything is written.
+- **A folder mounted at several container paths was hidden at one of
+  them** — and reported as hidden. Every path under which the container
+  reaches the folder is changed now (also the one through a mounted parent
+  folder), and the status shows the most permissive of them.
+- **Remove share could leave the access in place** when the entry in the
+  main compose file used a `${VARIABLE}` for the container path or a
+  relative source, or when a subfolder had a mount of its own. Entries are
+  matched by the folder they really mount, and the result is checked: if
+  the container would still reach the folder, nothing is changed.
+- **A failed change could leave broken files behind.** *Make permanent*
+  replaced the main compose file before the result was checked, an
+  override set aside for the change stayed set aside when the change
+  failed, and a check that timed out counted as passed. A change is all or
+  nothing now: checked first, and on any failure — including a project
+  that does not start — every file is put back and the project restarted
+  from them.
+- **Two windows on one project could overwrite each other's change** (the
+  mask of the other folder was lost). Changes take a lock on the project
+  folder.
 - **Make permanent + Hidden** forgot where the folder belongs: it could not
   be shown again and was offered as a new folder. The real path is kept in
   the main compose file (`x-docker-shell`) now.
@@ -55,33 +90,47 @@ Bug-fix release after a full review of code and docs. Update with
   could not switch off a limit set in the main compose file.
 - An override file of your own was overwritten without asking. The tool
   now asks, moves it to `.docker_shell_override_bak`, and *Reset project*
-  puts it back.
+  puts it back. A file that merely looks like one of an older Docker-Shell
+  (`user:` plus log rotation — anyone may have written that) is asked
+  about as well and never deleted by a reset on its own.
+- *Unmask* did not reach subfolders hidden by the main compose file (after
+  *Make permanent* with "Main folder only").
+- Changing the RAM limit of one service through *Make permanent* changed
+  every service that shared the value through a YAML anchor.
 - `user:` and `logging:` set by the project itself were overridden by the
   safety defaults.
 - When the status of a container could not be read, the panel kept the
   values of the container shown before and OK applied them. The actions
   are disabled in that case now.
-- A container path with a `:` in it (typed into the "ask" dialog or coming
-  from a folder name) was accepted and mounted something else. Such paths
-  are refused with a message now.
+- Folder names with `:` or `$` mounted something else: a colon broke the
+  `source:target` entry, and `$NAME` was replaced by Compose (a folder
+  `photos$HOLIDAY` became `photosAugust` with `HOLIDAY=August` in `.env`).
+  `$` is escaped and paths with a colon use the long volume syntax now.
 - A config file that is not a YAML mapping broke the start.
 - `setup.sh`: a failed venv creation left a directory behind that made
   every later run fail; `lang/*.yaml` files were not installed; a missing
   `python3-venv` is reported up front.
-- Docs: the override file is named after the compose file
-  (`compose.override.yaml`, …), not always `docker-compose.override.yml`.
+- Docs: the override file is not always `docker-compose.override.yml`; the
+  README describes which file is used, which projects can be changed, and
+  what masking does not protect against.
 
 ### Changed
 
 - **Network isolation lives in the override file.** The main compose file
-  is no longer edited for it. An isolation written into the main file by
-  1.3 or older is taken out again when the network is switched back on or
-  the project is reset.
+  is no longer edited for it. A `network_mode: none` that 1.3 or older may
+  have written into the main file is only taken out after asking (when the
+  network is switched on or the project is reset) — the line could just as
+  well be your own.
 - **Reset project** removes the override only. Changes made with *Make
-  permanent* / *Remove share* stay; the copy of the original main compose
-  file remains available as `.docker_shell_compose_bak`.
-- Every change is checked by `docker compose config` before the override
+  permanent* / *Remove share* stay. The copy of the original main compose
+  file is called `.docker_shell_compose_orig` now; a
+  `.docker_shell_compose_bak` made by an older version keeps that role.
+- Every change is checked by `docker compose config` — the new main file
+  and the new override together, as they will be active — before a file
   is replaced, and compose files are written atomically.
+- Masks created by 1.3 or older are writable. Opening such a project
+  offers to make them read-only; that also notes in the main compose file
+  which folder a permanent mask hides.
 - OK on a folder keeps individually configured subfolders; *Unmask* clears
   them.
 - Python ≥ 3.9 is required (3.8 was declared, but the code already used a
@@ -95,7 +144,8 @@ Bug-fix release after a full review of code and docs. Update with
   (`tests/test_gui_smoke.py`), a test that drives the real window against
   real containers (`tests/test_gui_docker.py`), and an extended E2E suite
   that checks the results inside the containers. CI runs all four on
-  Python 3.9 and 3.12.
+  Python 3.9 and 3.12. The Docker suites use a project name that is new
+  on every run and remove only their own containers and volumes.
 - `lang/TEMPLATE.yml.example` lists every UI string (checked by a test).
 
 ## 1.3.0 — 2026-07-12

@@ -12,13 +12,12 @@ Headless:  xvfb-run -a python3 tests/test_gui_docker.py
 
 import shutil
 import sys
-from pathlib import Path
 
-from _common import SANDBOX, Counter, cleanup, sh, skip
+from _common import Counter, cleanup, project_dir, sh, skip
 
 T = Counter()
 
-proj = Path(SANDBOX) / "guiproj"
+proj = project_dir("gui")      # unique per run, and so is the project name
 docs = proj / "documents"
 code = proj / "code"
 
@@ -34,8 +33,11 @@ def main():
 
     from _common import load_app
     ds = load_app(stub_gui=False)
-    errors = []
-    ds.messagebox.askyesno = lambda *a, **k: True
+    errors, asked = [], []
+    answers = {"yesnocancel": True}
+    ds.messagebox.askyesno = lambda *a, **k: asked.append(a) or True
+    ds.messagebox.askyesnocancel = (
+        lambda *a, **k: asked.append(a) or answers["yesnocancel"])
     ds.messagebox.showerror = lambda *a, **k: errors.append(a)
 
     for d in (docs, code / "sub"):
@@ -119,9 +121,55 @@ def main():
 
         app._on_reset_project()
         assert exec_in(["touch", "/documents/x"])[0] == 0
+        (docs / "x").unlink()
         assert not (proj / "compose.override.yaml").exists()
         assert "Read-Write" in app.lbl_status.cget("text")
         T.ok("reset project returns to the main compose file")
+
+        # ── make permanent: main file and override change in one step ──
+        app = open_panel(docs)
+        app.dropdown_mount.set("Read-Only")
+        app._on_persist()
+        assert exec_in(["touch", "/documents/x"])[0] != 0
+        assert f"{docs}:/documents:ro" in (proj / "compose.yaml").read_text()
+        assert "survives a reset" in app.lbl_status.cget("text")
+        app._on_reset_project()
+        assert exec_in(["touch", "/documents/x"])[0] != 0
+        T.ok("make permanent through the panel survives the reset")
+
+        # ── a change the container cannot start with ──
+        before = {f.name: f.read_bytes() for f in proj.iterdir() if f.is_file()}
+        app = open_panel(docs / "ghost")          # no such folder
+        app.dropdown_mount.set("Hidden (masked)")
+        app._on_apply()
+        assert len(errors) == 1 and "was restored" in errors[0][1], errors
+        errors.clear()
+        assert {f.name: f.read_bytes() for f in proj.iterdir()
+                if f.is_file()} == before
+        assert exec_in(["cat", "/documents/doc.txt"]) == (0, "doc-content")
+        T.ok("failed start: error shown, files and container as before")
+
+        # ── an override that only looks like one of v1.3: the user decides ──
+        app = open_panel(docs)
+        lookalike = (f"services:\n  app:\n    user: '{app.backend.uid_gid}'\n"
+                     "    logging:\n      driver: json-file\n      options:\n"
+                     "        max-size: 10m\n        max-file: '3'\n")
+        (proj / "compose.override.yaml").write_text(lookalike)
+        asked.clear()
+        answers["yesnocancel"] = None             # Cancel
+        app.dropdown_mount.set("Hidden (masked)")
+        app._on_apply()
+        assert (proj / "compose.override.yaml").read_text() == lookalike
+        answers["yesnocancel"] = False            # "it is mine"
+        app._on_apply()
+        assert exec_in(["ls", "-A", "/documents"]) == (0, "")
+        assert (proj / ".docker_shell_override_bak").read_text() == lookalike
+        assert any("cannot be told for sure" in a[1] for a in asked)
+        app = open_panel(docs)
+        app._on_reset_project()
+        assert (proj / "compose.override.yaml").read_text() == lookalike
+        assert exec_in(["cat", "/documents/doc.txt"]) == (0, "doc-content")
+        T.ok("look-alike override: asked, set aside, given back by the reset")
 
         assert errors == [], errors
         print(f"\nALL {T.passed} GUI+DOCKER TESTS PASSED")

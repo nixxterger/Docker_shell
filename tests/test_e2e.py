@@ -15,12 +15,15 @@ import shutil
 import sys
 from pathlib import Path
 
-from _common import SANDBOX, Counter, cleanup, load_app, sh, skip
+import yaml
+
+from _common import Counter, cleanup, load_app, project_dir, sh, skip
 
 ds = load_app()
 T = Counter()
 
-proj = Path(SANDBOX) / "proj"
+proj = project_dir("e2e")      # unique per run, and so is the project name
+SIDE = []                      # (compose command, directory) of extra projects
 data = proj / "testdata"       # /data in testsvc, /data2 in svc2
 docs = proj / "documents"      # /documents — a second folder of testsvc
 media = proj / "media"         # /media, compose source uses ${MEDIA_DIR}
@@ -70,7 +73,8 @@ def make_tree():
     (docs / "doc.txt").write_text("doc-content")
     (media / "m.txt").write_text("media-content")
     (neu / "new.txt").write_text("new-content")
-    (proj / ".env").write_text(f"MEDIA_DIR={proj}\n")
+    (proj / ".env").write_text(
+        f"MEDIA_DIR={proj}\nDOCS_DEST=/documents\nHOLIDAY=August\n")
 
 
 def up():
@@ -82,11 +86,17 @@ def fresh():
     """Back to the original project: no override, no backups."""
     make_tree()
     (proj / "compose.yaml").write_text(ORIG)
-    for name in ("compose.override.yaml", ".docker_shell_compose_bak",
-                 ".docker_shell_override_bak"):
+    for name in ds.OVERRIDE_NAMES + (ds.BACKUP_NAME, ds.LEGACY_BACKUP_NAME,
+                                     ds.OVERRIDE_BACKUP_NAME):
         if (proj / name).exists():
             (proj / name).unlink()
     up()
+
+
+def files():
+    """Every file in the project directory with its content."""
+    return {f.name: f.read_bytes() for f in sorted(proj.iterdir())
+            if f.is_file()}
 
 
 def get_ctr(folder, service="testsvc"):
@@ -101,8 +111,19 @@ def apply(folder, mode, service="testsvc", ram=0, **extra):
     """What the OK button does; returns the (recreated) container."""
     config = dict({"target_folder": str(folder), "mount_mode": mode,
                    "ram_limit_gb": ram}, **extra)
-    b.write_override(str(proj), service, config)
-    up()
+    okup, err = b.run_and_apply(
+        str(proj), lambda: b.write_override(str(proj), service, config))
+    assert okup, err
+    return get_ctr(folder, service)
+
+
+def persist(folder, mode, service="testsvc", ram=0):
+    """What the "Make permanent" button does."""
+    config = {"target_folder": str(folder), "mount_mode": mode,
+              "ram_limit_gb": ram}
+    okup, err = b.run_and_apply(
+        str(proj), lambda: b.persist_to_main(str(proj), service, config))
+    assert okup, err
     return get_ctr(folder, service)
 
 
@@ -234,15 +255,15 @@ def s_rejected_configuration():
     apply(docs, "masked")
     before = (proj / "compose.override.yaml").read_text()
 
-    # A container path Compose cannot parse never reaches the override ...
-    for bad in ("/mnt/a:b", "relative/path"):
-        try:
-            b.write_override(str(proj), "testsvc", {
-                "target_folder": str(neu), "mount_mode": "rw",
-                "ram_limit_gb": 0, "new_dest": bad})
-            raise AssertionError(f"container path {bad!r} was accepted")
-        except ValueError as e:
-            assert bad in str(e), e
+    # A container path that is not absolute never reaches the override ...
+    bad = "relative/path"
+    try:
+        b.write_override(str(proj), "testsvc", {
+            "target_folder": str(neu), "mount_mode": "rw",
+            "ram_limit_gb": 0, "new_dest": bad})
+        raise AssertionError(f"container path {bad!r} was accepted")
+    except ValueError as e:
+        assert bad in str(e), e
     assert (proj / "compose.override.yaml").read_text() == before
 
     # ... and whatever Compose itself rejects leaves the file as it was
@@ -412,10 +433,7 @@ def s_make_permanent():
                   exec_in(ctr, ["printenv", "ZIP"]),
                   inspect(ctr, '{{index .Config.Labels "ds.test.port"}}'))
 
-    config = {"target_folder": str(data), "mount_mode": "ro", "ram_limit_gb": 1}
-    b.persist_to_main(str(proj), "testsvc", config)
-    b.write_override(str(proj), "testsvc", config)
-    up()
+    persist(data, "ro", ram=1)
     main_c = ds.load_compose_yaml(proj / "compose.yaml")
     vols = main_c["services"]["testsvc"]["volumes"]
     assert f"{data}:/data:ro" in vols, vols
@@ -442,11 +460,7 @@ def s_make_permanent():
 
 def s_permanently_hidden():
     fresh()
-    config = {"target_folder": str(docs), "mount_mode": "masked",
-              "ram_limit_gb": 0}
-    b.persist_to_main(str(proj), "testsvc", config)
-    b.write_override(str(proj), "testsvc", config)
-    up()
+    persist(docs, "masked")
     okup, err = b.reset_compose(str(proj))
     assert okup, err
     ctr = get_ctr(docs)
@@ -505,6 +519,292 @@ def s_remove_share():
     T.ok("remove share (gone from main+override, access revoked)")
 
 
+# ── Scenarios from the counter-review of 1.4.0 ───────────────────
+
+def s_override_name():
+    fresh()
+    # compose.yaml + compose.override.yml is a pair Compose accepts: the
+    # override it loads must be the one the tool writes
+    apply(data, "masked")
+    (proj / "compose.override.yaml").rename(proj / "compose.override.yml")
+    ctr = apply(docs, "masked")
+    assert not (proj / "compose.override.yaml").exists()
+    assert exec_in(ctr, ["ls", "-A", "/documents"]) == (0, ""), \
+        "the folder is still visible: the change went into another file"
+    assert exec_in(ctr, ["ls", "-A", "/data"]) == (0, "")
+    okup, err = b.reset_compose(str(proj))
+    assert okup and not ds.find_override_files(proj), err
+    T.ok("compose.yaml + compose.override.yml: the active override is used")
+
+    # the user's own override under that name: set aside with all its
+    # settings still listed in the file, and back in force after the reset
+    own = "services:\n  testsvc:\n    environment:\n      MINE: kept\n"
+    (proj / "compose.override.yml").write_text(own)
+    up()
+    assert exec_in(get_ctr(data), ["printenv", "MINE"]) == (0, "kept")
+    try:
+        b.write_override(str(proj), "testsvc", {
+            "target_folder": str(data), "mount_mode": "masked", "ram_limit_gb": 0})
+        raise AssertionError("the user's override was overwritten")
+    except ds.ForeignOverrideError as e:
+        assert e.path == proj / "compose.override.yml"
+    okup, err = b.run_and_apply(
+        str(proj), lambda: b.write_override(str(proj), "testsvc", {
+            "target_folder": str(data), "mount_mode": "masked",
+            "ram_limit_gb": 0}), override="adopt")
+    assert okup, err
+    assert exec_in(get_ctr(data), ["ls", "-A", "/data"]) == (0, "")
+    okup, err = b.reset_compose(str(proj))
+    assert okup, err
+    assert (proj / "compose.override.yml").read_text() == own
+    ctr = get_ctr(data)
+    assert exec_in(ctr, ["printenv", "MINE"]) == (0, "kept")
+    assert exec_in(ctr, ["cat", "/data/file.txt"]) == (0, "secret")
+    T.ok("own override under the other name: set aside, restored by reset")
+
+
+def s_project_as_started():
+    # A project that was started with its own name, an env file and a
+    # profile. A bare `docker compose up -d` in its folder would start a
+    # SECOND project, without the variable, and leave the profile service
+    # alone.
+    side = project_dir("side")
+    name = "dstest-custom-" + side.name.rsplit("-", 1)[1]
+    shared = side / "shared"
+    shared.mkdir(parents=True)
+    (shared / "s.txt").write_text("shared-content")
+    (side / "alt.env").write_text(f"SIDE_DIR={side}\n")
+    service = ("    image: alpine:latest\n    command: sleep 3600\n"
+               "    stop_signal: SIGKILL\n    volumes:\n"
+               "      - ${SIDE_DIR}/shared:/shared\n")
+    (side / "compose.yaml").write_text(
+        "services:\n  main:\n" + service
+        + "  dbg:\n    profiles: [debug]\n" + service)
+    start = ["docker", "compose", "-p", name, "--env-file", "alt.env",
+             "--profile", "debug"]
+    SIDE.append((start, side))
+    r = sh(start + ["up", "-d"], cwd=side)
+    assert r.returncode == 0, r.stderr
+
+    def ctr(svc):
+        found = [c for c in b.scan_containers(str(shared))
+                 if c["compose_dir"] == str(side) and c["service_name"] == svc]
+        assert found, f"{svc} is not running"
+        return found[0]
+
+    def projects():
+        out = sh(["docker", "ps", "-a", "--filter",
+                  f"label=com.docker.compose.project.working_dir={side}",
+                  "--format", '{{.Label "com.docker.compose.project"}}']).stdout
+        return set(out.split())
+
+    assert ctr("main")["new_mount"] is False      # ${SIDE_DIR} from alt.env
+    for svc in ("main", "dbg"):
+        okup, err = b.run_and_apply(
+            str(side), lambda: b.write_override(str(side), svc, {
+                "target_folder": str(shared), "mount_mode": "masked",
+                "ram_limit_gb": 0}))
+        assert okup, err
+        assert exec_in(ctr(svc), ["ls", "-A", "/shared"]) == (0, ""), svc
+        st = b.get_status(ctr(svc)["id"], str(shared), str(side), svc)
+        assert st["mount_mode"] == "masked", st
+    assert projects() == {name}, projects()
+    T.ok("project name, env file and profile of the running project are kept")
+
+    okup, err = b.reset_compose(str(side))
+    assert okup, err
+    for svc in ("main", "dbg"):
+        assert exec_in(ctr(svc), ["cat", "/shared/s.txt"]) == (0, "shared-content")
+    assert projects() == {name}, projects()
+    T.ok("reset of such a project brings every service back")
+
+
+def s_two_mount_points():
+    fresh()
+    (proj / "compose.yaml").write_text(ORIG.replace(
+        f"      - {docs}:/documents\n",
+        f"      - {docs}:/documents\n      - {docs}:/mirror:ro\n"))
+    up()
+    ctr = get_ctr(docs)
+    st = status(docs, ctr)
+    assert st["dests"] == ["/documents", "/mirror"] and st["mount_points"] == 2, st
+    assert st["mount_mode"] == "rw", st
+
+    ctr = apply(docs, "masked")
+    for path in ("/documents", "/mirror"):
+        assert exec_in(ctr, ["ls", "-A", path]) == (0, ""), \
+            f"the folder is still visible at {path}"
+    assert status(docs, ctr)["mount_mode"] == "masked"
+
+    ctr = apply(docs, "ro")
+    for path in ("/documents", "/mirror"):
+        assert exec_in(ctr, ["cat", f"{path}/doc.txt"]) == (0, "doc-content")
+        assert exec_in(ctr, ["touch", f"{path}/x"])[0] != 0
+    T.ok("a folder mounted at two container paths is hidden at both")
+
+    okup, err = b.remove_share(str(proj), "testsvc", str(docs))
+    assert okup, err
+    ctr = get_ctr(docs)
+    assert ctr["new_mount"] is True
+    for path in ("/documents", "/mirror"):
+        assert exec_in(ctr, ["ls", path])[0] != 0, f"{path} is still mounted"
+    T.ok("remove share takes both mounts away")
+
+
+def s_remove_share_resolved():
+    fresh()
+    # the container path comes from a variable, the sources are relative,
+    # and a subfolder has a mount of its own elsewhere
+    (docs / "inner").mkdir(exist_ok=True)
+    (proj / "compose.yaml").write_text(ORIG.replace(
+        f"      - {docs}:/documents\n",
+        "      - ./documents:${DOCS_DEST}\n"
+        "      - ./documents/inner:/inner:ro\n"))
+    up()
+    ctr = get_ctr(docs)
+    assert ctr["new_mount"] is False
+    assert exec_in(ctr, ["cat", "/documents/doc.txt"]) == (0, "doc-content")
+    assert exec_in(ctr, ["ls", "/inner"])[0] == 0
+
+    okup, err = b.remove_share(str(proj), "testsvc", str(docs))
+    assert okup, err
+    ctr = get_ctr(docs)
+    for path in ("/documents", "/inner"):
+        assert exec_in(ctr, ["ls", path])[0] != 0, f"{path} is still mounted"
+    text = (proj / "compose.yaml").read_text()
+    assert "documents" not in text, text
+    assert "${MEDIA_DIR}/media:/media" in text         # others stay verbatim
+    assert exec_in(ctr, ["cat", "/media/m.txt"]) == (0, "media-content")
+    T.ok("remove share with ${VAR} target and relative sources: access gone")
+
+
+def s_failed_start_is_rolled_back():
+    fresh()
+    apply(data, "ro", ram=1)
+    before = files()
+    # A mask below a read-only mount whose folder does not exist: Compose
+    # accepts the files, but the container cannot be started with them.
+    ghost = {"target_folder": str(data / "ghost"), "mount_mode": "masked",
+             "ram_limit_gb": 1}
+    okup, err = b.run_and_apply(
+        str(proj), lambda: b.write_override(str(proj), "testsvc", ghost))
+    assert not okup and "previous configuration was restored" in err, err
+    assert files() == before, "the failed change is still in the files"
+    ctr = get_ctr(data)
+    assert exec_in(ctr, ["cat", "/data/file.txt"]) == (0, "secret")
+    assert exec_in(ctr, ["touch", "/data/x"])[0] != 0   # still read-only
+
+    # the same for "Make permanent": main file and override come back
+    okup, err = b.run_and_apply(
+        str(proj), lambda: b.persist_to_main(str(proj), "testsvc", ghost))
+    assert not okup, "the container started with a mask it cannot mount"
+    assert files() == before
+    assert exec_in(get_ctr(data), ["cat", "/data/file.txt"]) == (0, "secret")
+    T.ok("a change the container cannot start with is undone completely")
+
+
+def s_legacy_permanent_mask():
+    fresh()
+    # What v1.3 left behind after "Make permanent" + hidden: a WRITABLE
+    # mask instead of the folder in the main file, the original as backup —
+    # and an override in its old format with a writable mask as well.
+    (proj / ds.LEGACY_BACKUP_NAME).write_text(ORIG)
+    (proj / "compose.yaml").write_text(ORIG.replace(
+        f"      - {docs}:/documents\n", f"      - {ds.TEMP_LEER}:/documents\n"))
+    (proj / "compose.override.yaml").write_text(yaml.dump({"services": {"svc2": {
+        "user": b.uid_gid,
+        "logging": {"driver": "json-file",
+                    "options": {"max-size": "10m", "max-file": "3"}},
+        "volumes": [f"{ds.TEMP_LEER}:/data2"]}}}, sort_keys=False))
+    up()
+    assert b.find_writable_masks(str(proj)) == {
+        "testsvc": ["/documents"], "svc2": ["/data2"]}
+    ctr = get_ctr(docs)
+    assert ctr["new_mount"] is False              # known through the backup
+    assert status(docs, ctr)["mount_mode"] == "masked"
+
+    okup, err = b.run_and_apply(str(proj), lambda: b.harden_masks(str(proj)))
+    assert okup, err
+    assert b.find_writable_masks(str(proj)) == {}
+    ctr = get_ctr(docs)
+    assert exec_in(ctr, ["touch", "/documents/evil"])[0] != 0
+    assert exec_in(get_ctr(data, "svc2"), ["touch", "/data2/evil"])[0] != 0
+    assert os.listdir(ds.TEMP_LEER) == []
+    assert override()["x-docker-shell"]["version"] == ds.STATE_VERSION
+    T.ok("writable masks of v1.3 are found and made read-only")
+
+    okup, err = b.reset_compose(str(proj))
+    assert okup, err
+    ctr = get_ctr(docs)
+    assert ctr["new_mount"] is False and status(docs, ctr)["dest"] == "/documents"
+    ctr = apply(docs, "rw")
+    assert exec_in(ctr, ["cat", "/documents/doc.txt"]) == (0, "doc-content")
+    T.ok("a folder v1.3 hid permanently keeps its container path after reset")
+
+
+def s_unmask_permanent_main_only():
+    fresh()
+    ctr = persist(data, "main_only")
+    assert exec_in(ctr, ["ls", "-A", "/data/sub1"]) == (0, "")
+    ctr = apply(data, "ro", reset_subtree=True)   # the Unmask button
+    assert exec_in(ctr, ["cat", "/data/sub1/a.txt"]) == (0, "sub1-content"), \
+        "the subfolder hidden by the main compose file stayed hidden"
+    assert exec_in(ctr, ["touch", "/data/sub1/x"])[0] != 0
+    st = status(data, ctr)
+    assert st["mount_mode"] == "ro" and st["hidden_subfolders"] == 0, st
+    okup, err = b.reset_compose(str(proj))        # back to the permanent state
+    assert okup, err
+    assert exec_in(get_ctr(data), ["ls", "-A", "/data/sub1"]) == (0, "")
+    T.ok("unmask after a permanent 'main folder only' shows the subfolders")
+
+
+def s_literal_paths():
+    fresh()
+    # .env defines HOLIDAY=August: written unescaped, Compose would mount
+    # "photosAugust" (and Docker would create it) instead of this folder
+    odd = proj / "photos$HOLIDAY"
+    colon = proj / "a:b"
+    for folder in (odd, colon, proj / "photosAugust"):
+        folder.mkdir(exist_ok=True)
+    (colon / "part:label").mkdir(exist_ok=True)
+    (odd / "p.txt").write_text("photo-content")
+    (colon / "c.txt").write_text("colon-content")
+    (colon / "part:label" / "l.txt").write_text("label-content")
+
+    ctr = apply(odd, "rw")
+    assert exec_in(ctr, ["cat", f"{odd}/p.txt"]) == (0, "photo-content"), \
+        "another folder was mounted"
+    assert inspect(ctr, "{{range .Mounts}}{{.Source}}\n{{end}}").count(
+        "photosAugust") == 0
+    ctr = apply(odd, "masked")
+    assert exec_in(ctr, ["ls", "-A", str(odd)]) == (0, "")
+    assert status(odd, ctr)["mount_mode"] == "masked"
+    ctr = persist(odd, "ro")
+    okup, err = b.reset_compose(str(proj))
+    assert okup, err
+    ctr = get_ctr(odd)
+    assert ctr["new_mount"] is False
+    assert exec_in(ctr, ["cat", f"{odd}/p.txt"]) == (0, "photo-content")
+    assert exec_in(ctr, ["touch", f"{odd}/x"])[0] != 0
+    T.ok("a folder name with '$' is mounted literally (override and main file)")
+
+    ctr = apply(colon, "ro")
+    assert exec_in(ctr, ["cat", f"{colon}/c.txt"]) == (0, "colon-content")
+    assert exec_in(ctr, ["touch", f"{colon}/x"])[0] != 0
+    ctr = apply(colon, "masked")
+    assert exec_in(ctr, ["ls", "-A", str(colon)]) == (0, "")
+    # "Main folder only" + "Make permanent" with a subfolder called
+    # part:label used to leave an invalid main compose file behind
+    ctr = persist(colon, "main_only")
+    assert exec_in(ctr, ["cat", f"{colon}/c.txt"]) == (0, "colon-content")
+    assert exec_in(ctr, ["ls", "-A", f"{colon}/part:label"]) == (0, "")
+    assert status(colon, ctr)["mount_mode"] == "main_only"
+    okup, err = b.reset_compose(str(proj))
+    assert okup, err
+    assert exec_in(get_ctr(colon), ["ls", "-A", f"{colon}/part:label"]) == (0, "")
+    T.ok("folder names with ':' work through the long volume syntax")
+
+
 def main():
     if shutil.which("docker") is None or sh(["docker", "ps", "-q"]).returncode != 0:
         return skip("docker not available")
@@ -522,7 +822,12 @@ def main():
                          s_network, s_ram, s_reset_and_inherited,
                          s_preset_naming, s_make_permanent,
                          s_permanently_hidden, s_orphaned_masks,
-                         s_remove_share):
+                         s_remove_share, s_override_name,
+                         s_project_as_started, s_two_mount_points,
+                         s_remove_share_resolved,
+                         s_failed_start_is_rolled_back,
+                         s_legacy_permanent_mask,
+                         s_unmask_permanent_main_only, s_literal_paths):
             scenario()
 
         assert os.listdir(ds.TEMP_LEER) == [], "sacrificial folder not empty"
@@ -530,7 +835,10 @@ def main():
         return 0
 
     finally:
+        # Only this run's projects: their names are unique (see project_dir)
         sh(["docker", "compose", "down", "-v", "-t", "1"], cwd=proj)
+        for start, side in SIDE:
+            sh(start + ["down", "-v", "-t", "1"], cwd=side)
         cleanup()
 
 

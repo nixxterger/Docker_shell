@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import types
+import uuid
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -43,6 +44,16 @@ def load_app(stub_gui=True):
 
 def sh(cmd, cwd=None):
     return subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
+
+
+def project_dir(kind):
+    """Directory for a throwaway compose project (not created yet).
+
+    Compose derives the project name from the directory name, so the name
+    is different on every run: a test run can never recreate or remove
+    (`down -v`!) the containers and volumes of another run — or of a real
+    project that happens to be called "proj"."""
+    return Path(SANDBOX) / f"dstest-{kind}-{uuid.uuid4().hex[:10]}"
 
 
 def cleanup():

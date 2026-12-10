@@ -34,27 +34,65 @@ Masks are mounted read-only. All of them share the one sacrificial folder
 (`~/.local/share/docker-shell/temp_leer`), so it has to stay empty — the
 tool warns at startup if it is not.
 
+A folder can reach a container in more than one way: mounted twice, or
+once itself and once through a folder above it. Docker-Shell changes the
+folder at **every** container path Compose resolves for it, and the status
+line shows the most permissive one (`2 mount points`).
+
+What masking does not do: it is not a sandbox. It covers the bind mounts
+of the project as Compose resolves them. A container that is privileged,
+has the Docker socket, or gets the folder through something that is not a
+bind mount of this project (a named volume whose `device:` points into
+it, another project) is outside Docker-Shell's view.
+
 ### How changes are applied
 
 ```
 file manager trigger
   → docker inspect, docker compose config   (scan + live status, ${VARS} resolved)
-  → <compose>.override.<ext>                (regenerated from Docker-Shell's state)
-  → docker compose config -q                (validated before the file is replaced)
-  → docker compose up -d
+  → lock the project folder                 (one Docker-Shell window at a time)
+  → new override (+ new main file)          (worked out from Docker-Shell's state)
+  → docker compose config                   (exactly these files, checked together)
+  → replace the files, docker compose up -d
+  → on any failure: previous files back, docker compose up -d again
 ```
 
-Everything Docker-Shell sets lives in the **override file** next to your
-compose file (`compose.override.yaml`, `docker-compose.override.yml`, …),
-which Compose loads automatically. The file belongs to the tool: it keeps
-its own state there (under `x-docker-shell`) and regenerates the rest from
-that state on every change — so the settings of other folders and other
-services of the same project stay in place. Delete the file, or use
-**Reset project**, to return to your main compose file.
+Everything Docker-Shell sets lives in the **override file** of the project,
+which Compose loads automatically. Compose looks for
+`compose.override.yml`, `compose.override.yaml`,
+`docker-compose.override.yml` and `docker-compose.override.yaml` — in that
+order, whatever the main file is called — and uses the first one it finds.
+Docker-Shell uses that same file; a new one is named after the main
+compose file. (With more than one override file in the folder Compose
+ignores all but the first, so Docker-Shell refuses to change the project
+until only one is left.)
+
+The file belongs to the tool: it keeps its own state there (under
+`x-docker-shell`) and regenerates the rest from that state on every change
+— so the settings of other folders and other services of the same project
+stay in place. Delete the file, or use **Reset project**, to return to
+your main compose file.
 
 The **main compose file** is only edited by the two explicit actions *Make
 permanent* and *Remove share*. A copy of the file from before the first
-such edit is kept next to it as `.docker_shell_compose_bak`.
+such edit is kept next to it as `.docker_shell_compose_orig`.
+
+A change is all or nothing: Compose checks the new files as the
+configuration that will really be active before any of them is replaced,
+and if the check or the following start fails, every file is put back as
+it was and the project is started from them again.
+
+### Which projects can be changed
+
+Docker-Shell works on projects that run from the **default compose file of
+their folder** (plus its override file). It addresses the project the way
+it is running — project name (`-p`), `--env-file` and the profiles of the
+running services are taken from the containers' labels.
+
+It refuses, with a message and before anything is written, when its files
+would not reach the project: the containers were started with other
+compose files (`-f some-other.yml`), more than one Compose project runs
+from the same folder, or the folder holds more than one override file.
 
 Good to know:
 
@@ -63,7 +101,19 @@ Good to know:
   `22:22`, `on`, `0440` or quoted strings are not reinterpreted.
 - If the project already has an override file of its own, Docker-Shell asks
   before it moves that file to `.docker_shell_override_bak` (its settings
-  stop applying until *Reset project* puts it back).
+  stop applying until *Reset project* puts it back under its old name).
+  *Reset project* never deletes an override file that is not provably
+  Docker-Shell's.
+- Folder names with `$` or `:` are mounted literally (`$` is escaped for
+  Compose, `:` uses the long volume syntax).
+- *Remove share* removes every mount of the folder and of its subfolders
+  from the main compose file — also entries written with `${VARIABLES}` or
+  relative paths — and checks the result. If the container would still
+  reach the folder (an entry inherited through `extends` or `include`),
+  it says so and changes nothing.
+- *Unmask* also shows subfolders that the main compose file hides (after
+  *Make permanent*). That part lives in the override: a reset returns to
+  what the main file says.
 - Safety defaults: managed containers run with your UID/GID and get log
   rotation, unless the service sets `user:` / `logging:` itself. The UID
   mapping can be switched off in the settings.
@@ -71,7 +121,7 @@ Good to know:
   file sets itself (a `network_mode: none`, a `networks:` list, a memory
   limit). That uses Compose's `!reset` tag and needs Docker Compose ≥ 2.24.
   If Compose rejects a change, the tool shows the error and leaves the
-  existing override untouched.
+  project's files untouched.
 
 ## Requirements
 
@@ -102,18 +152,38 @@ inside compose projects are not touched by the uninstaller).
 <details>
 <summary>Upgrading from 1.3 or older</summary>
 
-- Existing override files are taken over automatically with the next change.
-- Network isolation is kept in the override file now. An isolation that an
-  older version wrote into the main compose file is taken out again when
-  you switch the network back on or reset the project.
+The old versions left no reliable mark on what they wrote, so wherever
+Docker-Shell cannot be sure it asks instead of guessing:
+
+- **Override file.** An override that contains a mask or the tool's own
+  key is taken over with the next change. One that only sets `user:` and
+  log rotation looks exactly like something you could have written
+  yourself — the tool asks whose file it is before it changes or removes
+  it.
+- **Network isolation** is kept in the override file now. If the main
+  compose file still has a `network_mode: none` that the backup of the old
+  version (`.docker_shell_compose_bak`) does not have, the tool asks when
+  you switch the network on or reset the project whether to take it out.
+  Say no if you added the line yourself. Without that old backup nothing
+  in the main file is ever touched by a reset.
+- **Masks used to be writable.** When you open a project that still has
+  such masks, the tool offers to make them read-only (the containers are
+  restarted). Until then they stay as they are. Check that the
+  sacrificial folder (`~/.local/share/docker-shell/temp_leer`) is empty.
+- **Folders hidden with *Make permanent*** are found again through the old
+  backup file; the same dialog writes their path into the main compose
+  file, after which the backup is no longer needed for that. If you
+  deleted the backup earlier, such a folder is offered as a new one — put
+  its original mount line back into the compose file by hand.
 - *Reset project* no longer restores the main compose file from its backup,
   so *Make permanent* really survives a reset.
 - Older versions rewrote the main compose file when the network toggle was
   used and could change values on the way (an unquoted `22:22` port became
   `1342`, `on` became `true`). If you used the toggle, compare your compose
   file with `.docker_shell_compose_bak` in the project folder.
-- Masks used to be writable. Check that the sacrificial folder
-  (`~/.local/share/docker-shell/temp_leer`) is empty.
+- The backup of the main compose file is called `.docker_shell_compose_orig`
+  from this version on; an existing `.docker_shell_compose_bak` keeps its
+  role and no second copy is made.
 
 </details>
 
@@ -149,7 +219,7 @@ The menu also offers **Reset project**: removes Docker-Shell's override
 file, which reverts every setting that was not made permanent, and puts
 back an override file of your own that was set aside. Changes made with
 *Make permanent* or *Remove share* are part of the main compose file and
-stay; to undo those, copy `.docker_shell_compose_bak` back over it.
+stay; to undo those, copy `.docker_shell_compose_orig` back over it.
 
 **Custom languages:** drop a `lang/<code>.yml` file (English string →
 translation, see `lang/TEMPLATE.yml.example`) next to the app or into
@@ -168,6 +238,8 @@ The tests need PyYAML (`pip install PyYAML`). The two GUI tests also need
 customtkinter and a display, and skip themselves otherwise; after
 `setup.sh` the app's own interpreter has everything:
 `~/.local/share/docker-shell/venv/bin/python tests/test_gui_smoke.py`.
+The Docker suites create their projects under a name that is new on every
+run (`dstest-…`) and remove only those.
 
 ⚠️ Hobby project maintained by one person. Use at your own risk (backups included by design).
 

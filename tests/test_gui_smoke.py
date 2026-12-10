@@ -20,7 +20,11 @@ class FakeBackend:
     def __init__(self):
         self.calls = []
         self.status = None
-        self.foreign_once = False
+        self.raise_once = None        # "foreign" | "unclear"
+        self.fail = None              # error text of a failed apply
+        self.kind = "current"         # what override_kind reports
+        self.legacy_network = []      # services legacy_network_services reports
+        self.writable = {}            # what find_writable_masks reports
         self.ds = None
 
     def override_backup_path(self, compose_dir):
@@ -40,31 +44,48 @@ class FakeBackend:
     def find_orphaned_masks(self, compose_dir, service_name):
         return []
 
-    def check_override(self, compose_dir):
-        self.calls.append(("check_override",))
+    def find_writable_masks(self, compose_dir):
+        return self.writable
+
+    def harden_masks(self, compose_dir):
+        self.calls.append(("harden",))
+        self.writable = {}
+        return 1
+
+    def legacy_network_services(self, compose_dir):
+        return self.legacy_network
+
+    def override_kind(self, compose_dir):
+        return self.kind, Path(compose_dir) / "compose.override.yaml"
+
+    def run_and_apply(self, compose_dir, change=None, override=None):
+        """Like the real one: all or nothing, the change runs inside."""
+        if self.raise_once and override is None:
+            error = {"foreign": self.ds.ForeignOverrideError,
+                     "unclear": self.ds.UnclearOverrideError}[self.raise_once]
+            self.raise_once = None
+            raise error("/proj/compose.override.yaml")
+        if override:
+            self.calls.append((override,))
+        if change:
+            change()
+        self.calls.append(("apply",))
+        return (False, self.fail) if self.fail else (True, None)
 
     def write_override(self, compose_dir, service_name, config):
-        if self.foreign_once:
-            self.foreign_once = False
-            raise self.ds.ForeignOverrideError("/proj/compose.override.yaml")
         self.calls.append(("write_override", service_name, dict(config)))
 
     def persist_to_main(self, compose_dir, service_name, config):
         self.calls.append(("persist_to_main", service_name, dict(config)))
 
-    def adopt_foreign_override(self, compose_dir):
-        self.calls.append(("adopt",))
-
-    def remove_share(self, compose_dir, service_name, folder):
-        self.calls.append(("remove_share", service_name, folder))
+    def remove_share(self, compose_dir, service_name, folder, apply=True):
+        self.calls.append(("remove_share", service_name, folder, apply))
         return True, None
 
-    def reset_compose(self, compose_dir):
-        self.calls.append(("reset",))
-        return True, None
-
-    def apply_compose(self, compose_dir):
-        self.calls.append(("apply",))
+    def reset_compose(self, compose_dir, undo_legacy_network=False,
+                      remove_unclear_override=False):
+        self.calls.append(("reset", undo_legacy_network,
+                           remove_unclear_override))
         return True, None
 
 
@@ -72,7 +93,8 @@ def status(mode="rw", **kw):
     st = {"is_isolated": False, "memory_gb": 0, "memory_bytes": 0,
           "mounts": [], "mount_mode": mode, "inherited": False,
           "has_parent_mount": False, "hidden_subfolders": 0,
-          "dest": "/data", "live_dest": None}
+          "dest": "/data", "dests": ["/data"], "mount_points": 1,
+          "live_dest": None, "live_dests": []}
     st.update(kw)
     return st
 
@@ -97,7 +119,16 @@ def main():
     backend.ds = ds
     ds.DockerBackend = lambda: backend
     asked, errors = [], []
-    ds.messagebox.askyesno = lambda *a, **k: asked.append(a) or True
+    answers = {"yesno": True, "yesnocancel": True}
+
+    def ask(kind):
+        def dialog(*a, **k):
+            asked.append(a)
+            return answers[kind]
+        return dialog
+
+    ds.messagebox.askyesno = ask("yesno")
+    ds.messagebox.askyesnocancel = ask("yesnocancel")
     ds.messagebox.showerror = lambda *a, **k: errors.append(a)
 
     folder = Path(SANDBOX) / "folder"
@@ -171,10 +202,11 @@ def main():
         assert app.banner_new_mount.winfo_manager() == "pack"
         assert app.dropdown_mount.get() == "Read-Only"  # safe default
         assert state(app.btn_remove) == "disabled"
-        show(status("masked", live_dest="/media", dest="/media"))
+        show(status("masked", live_dest="/media", live_dests=["/media"],
+                    dest="/media", dests=["/media"]))
         assert app.banner_new_mount.winfo_manager() == ""
         assert app.dropdown_mount.get() == "Hidden (masked)"
-        assert app._collect_config()["new_dest"] == "/media"
+        assert app._collect_config()["live_dests"] == ["/media"]
         T.ok("new-folder banner, default mode, live container path passed on")
 
         # ── unmask / make permanent / remove share ──
@@ -184,23 +216,97 @@ def main():
         show(status("ro"))
         app._on_persist()
         names = [c[0] for c in backend.calls]
-        assert names == ["check_override", "persist_to_main",
-                         "write_override", "apply"], names
+        # one step: main file and override are checked and written together
+        assert names == ["persist_to_main", "apply"], names
         assert "survives a reset" in app.lbl_status.cget("text")
         show(status("ro"))
         app._on_remove()
-        assert backend.calls[0] == ("remove_share", "app", str(folder))
+        assert backend.calls == [("remove_share", "app", str(folder), False),
+                                 ("apply",)], backend.calls
         T.ok("unmask, make permanent, remove share call the backend correctly")
 
         # ── the project already has an override of its own ──
         show(status("rw"))
         asked.clear()
-        backend.foreign_once = True
+        backend.raise_once = "foreign"
         app._on_apply()
         names = [c[0] for c in backend.calls]
         assert names == ["adopt", "write_override", "apply"], names
         assert len(asked) == 1 and ".docker_shell_override_bak" in asked[0][1]
         T.ok("foreign override: asks first, then sets it aside and continues")
+
+        # ── an override that only LOOKS like one of an older version ──
+        for answer, expected in ((True, ["claim", "write_override", "apply"]),
+                                 (False, ["adopt", "write_override", "apply"]),
+                                 (None, [])):
+            show(status("rw"))
+            asked.clear()
+            answers["yesnocancel"] = answer
+            backend.raise_once = "unclear"
+            app._on_apply()
+            assert [c[0] for c in backend.calls] == expected, (answer, backend.calls)
+            assert len(asked) == 1 and "cannot be told for sure" in asked[0][1]
+        show(status("rw"))
+        asked.clear()
+        backend.kind, answers["yesnocancel"] = "unclear", False
+        app._on_reset_project()
+        assert backend.calls == [("reset", False, False)], backend.calls
+        assert len(asked) == 2                    # reset?, whose file is it?
+        backend.calls.clear()
+        answers["yesnocancel"] = True
+        app._on_reset_project()
+        assert backend.calls == [("reset", False, True)], backend.calls
+        backend.kind = "current"
+        T.ok("look-alike override: the user decides whose file it is")
+
+        # ── network_mode: none in the main file, maybe from v1.3 ──
+        backend.legacy_network = ["app"]
+        for answer in (True, False):
+            show(status("rw", is_isolated=True))
+            asked.clear()
+            answers["yesno"] = answer
+            app.toggle_network.select()           # switch the network on
+            app._on_apply()
+            sent = backend.calls[0][2]
+            assert sent["enable_network"] is True
+            assert sent.get("undo_legacy_network", False) is answer, sent
+            assert len(asked) == 1 and "network_mode: none" in asked[0][1]
+        answers["yesno"] = True
+        show(status("rw"))
+        asked.clear()
+        app._on_apply()                           # switch untouched: no question
+        assert asked == [] and "undo_legacy_network" not in backend.calls[0][2]
+        backend.calls.clear()
+        app._on_reset_project()
+        assert backend.calls == [("reset", True, False)], backend.calls
+        backend.legacy_network = []
+        T.ok("network entry of an older version is only removed after asking")
+
+        # ── writable masks of an older version, several mount points ──
+        show(status("masked", mount_points=2, dests=["/data", "/mirror"]))
+        assert "Hidden (masked) (2 mount points)" in app.lbl_status.cget("text")
+        backend.writable = {"app": ["/data"]}
+        asked.clear()
+        app._check_health(container)
+        assert backend.calls == [("harden",), ("apply",)], backend.calls
+        assert len(asked) == 1 and "app: /data" in asked[0][1]
+        backend.writable = {"app": ["/data"]}
+        asked.clear()
+        app._check_health(container)              # asked once per window
+        assert asked == []
+        backend.writable = {}
+        T.ok("writable masks are offered for repair; mount points are shown")
+
+        # ── the change failed: say so and stay open ──
+        show(status("rw"))
+        quits.clear()
+        backend.fail = "docker compose up failed\n\nThe previous configuration was restored."
+        app._on_apply()
+        assert len(errors) == 1 and "was restored" in errors[0][1], errors
+        assert quits == []
+        backend.fail = None
+        errors.clear()
+        T.ok("a failed change is reported, the window stays open")
 
         # ── status cannot be read: nothing may be applied ──
         show(None)

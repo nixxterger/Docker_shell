@@ -7,13 +7,18 @@ Masking bind-mounts an empty "sacrificial" folder over the real one, so
 data stays physically present but invisible to the container (protects
 against rm -rf and AI-agent hallucinations).
 
-Everything is written to <compose>.override.yml, which Docker-Shell owns
-and regenerates from its own state (kept in that file). The main compose
-file is only edited by the explicit "Make permanent" and "Remove share"
-actions; a copy of the original is kept next to it.
+Everything is written to the project's Compose override file, which
+Docker-Shell owns and regenerates from its own state (kept in that file).
+The main compose file is only edited by the explicit "Make permanent" and
+"Remove share" actions; a copy of the original is kept next to it.
+
+Every change is checked by Compose as the configuration that will really
+be active, written under a per-project lock, and undone if it fails.
 """
 
 import argparse
+import contextlib
+import fcntl
 import json
 import locale
 import logging
@@ -23,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 __version__ = "1.4.0"
@@ -194,8 +200,34 @@ _DE = {
         "Timeout nach {}s",
     "Compose rejects this configuration:\n{}":
         "Compose lehnt diese Konfiguration ab:\n{}",
-    "This path cannot be used for a mount (it must be absolute and must not contain ':'):\n{}":
-        "Dieser Pfad kann nicht eingebunden werden (er muss absolut sein und darf kein ':' enthalten):\n{}",
+    "This container path is not absolute:\n{}":
+        "Dieser Container-Pfad ist nicht absolut:\n{}",
+    # Project checks, locking, undo
+    "More than one Compose project runs from this folder ({}). Docker-Shell cannot tell which one to change.":
+        "Aus diesem Ordner laufen mehrere Compose-Projekte ({}). Docker-Shell kann nicht erkennen, welches geändert werden soll.",
+    "This project was started with compose files Docker-Shell does not manage:\n{}\n\nOnly projects that run from the default compose file of their folder (plus its override file) can be changed.":
+        "Dieses Projekt wurde mit Compose-Dateien gestartet, die Docker-Shell nicht verwaltet:\n{}\n\nÄndern lassen sich nur Projekte, die aus der Standard-Compose-Datei ihres Ordners (plus deren Override-Datei) laufen.",
+    "This project has more than one override file:\n{}\n\nCompose only loads the first one. Keep a single override file and try again.":
+        "Dieses Projekt hat mehr als eine Override-Datei:\n{}\n\nCompose lädt nur die erste. Behalte eine einzige Override-Datei und versuche es erneut.",
+    "Another Docker-Shell window is changing this project right now. Try again in a moment.":
+        "Ein anderes Docker-Shell-Fenster ändert dieses Projekt gerade. Versuche es gleich noch einmal.",
+    "The previous configuration was restored.":
+        "Die vorherige Konfiguration wurde wiederhergestellt.",
+    "The project files were restored, but the containers could not be started again:\n{}":
+        "Die Projektdateien wurden wiederhergestellt, die Container ließen sich aber nicht wieder starten:\n{}",
+    "The share cannot be removed completely — the container would still reach the folder through:\n{}\n\nNothing was changed. The entry is probably defined in a place Docker-Shell cannot edit (extends, include).":
+        "Die Freigabe lässt sich nicht vollständig entfernen – der Container käme weiterhin an den Ordner über:\n{}\n\nEs wurde nichts geändert. Der Eintrag steht vermutlich an einer Stelle, die Docker-Shell nicht bearbeiten kann (extends, include).",
+    # Leftovers of older versions
+    "This project has an override file that looks like one written by an older Docker-Shell version — but that cannot be told for sure:\n{}\n\nYes: it is Docker-Shell's, take it over.\nNo: it is mine — move it to\n{}\nuntil \"Reset project\" puts it back.":
+        "Dieses Projekt hat eine Override-Datei, die wie die einer älteren Docker-Shell-Version aussieht – sicher erkennen lässt sich das aber nicht:\n{}\n\nJa: Sie stammt von Docker-Shell, übernehmen.\nNein: Sie ist meine – nach\n{}\nverschieben, bis „Projekt zurücksetzen“ sie zurücklegt.",
+    "The override file of this project looks like one written by an older Docker-Shell version — but that cannot be told for sure:\n{}\n\nYes: it is Docker-Shell's, remove it.\nNo: it is mine, keep it.":
+        "Die Override-Datei dieses Projekts sieht wie die einer älteren Docker-Shell-Version aus – sicher erkennen lässt sich das aber nicht:\n{}\n\nJa: Sie stammt von Docker-Shell, entfernen.\nNein: Sie ist meine, behalten.",
+    "The main compose file sets network_mode: none for: {}\n\nA backup made by an older Docker-Shell version does not contain that. If that version switched the network off for you, the entry can be removed from the main compose file now.\n\nRemove it? Choose No if you added it yourself.":
+        "Die Haupt-Compose setzt network_mode: none für: {}\n\nEine Sicherung, die eine ältere Docker-Shell-Version angelegt hat, enthält das nicht. Falls diese Version das Netzwerk für dich abgeschaltet hat, kann der Eintrag jetzt aus der Haupt-Compose entfernt werden.\n\nEntfernen? Wähle Nein, wenn du ihn selbst eingetragen hast.",
+    "Writable masks": "Beschreibbare Maskierungen",
+    "These hidden folders are masked with a WRITABLE mount (created by an older Docker-Shell version):\n\n{}\n\nA container can write into such a mask, and whatever it writes shows up in every other hidden folder.\n\nMake them read-only now? The containers are restarted.":
+        "Diese versteckten Ordner sind mit einem BESCHREIBBAREN Mount maskiert (von einer älteren Docker-Shell-Version angelegt):\n\n{}\n\nEin Container kann in eine solche Maske schreiben, und was er schreibt, taucht in jedem anderen versteckten Ordner auf.\n\nJetzt schreibgeschützt machen? Die Container werden neu gestartet.",
+    "{} mount points": "{} Einhängepunkte",
     "The mask folder is not empty — its contents are visible in every hidden folder:\n{}":
         "Der Maskierungs-Ordner ist nicht leer – sein Inhalt ist in jedem versteckten Ordner sichtbar:\n{}",
     "Docker command not found. Is Docker installed?":
@@ -356,8 +388,23 @@ def find_compose_file(compose_dir):
     return None
 
 
+# Override file names in the order Compose looks for them. Compose loads
+# the FIRST one that exists — whatever the main compose file is called
+# (compose.yaml next to compose.override.yml is a valid pair).
+OVERRIDE_NAMES = ("compose.override.yml", "compose.override.yaml",
+                  "docker-compose.override.yml", "docker-compose.override.yaml")
+
+
+def find_override_files(compose_dir):
+    """Existing override files of a project directory, in Compose's lookup
+    order. Compose uses the first and ignores the rest (with a warning)."""
+    return [Path(compose_dir) / name for name in OVERRIDE_NAMES
+            if (Path(compose_dir) / name).is_file()]
+
+
 def override_path_for(compose_file):
-    """Matching override file name (compose.yaml -> compose.override.yaml)."""
+    """Name for a NEW override file (compose.yaml -> compose.override.yaml).
+    An existing override file decides instead: see find_override_files."""
     base = Path(compose_file)
     return base.with_name(f"{base.stem}.override{base.suffix}")
 
@@ -459,11 +506,23 @@ def _setup_compose_yaml():
 _setup_compose_yaml()
 
 
+def _unshare(node):
+    """Deep copy that gives every place its own object. PyYAML hands out
+    the SAME dict for an anchor and all its aliases (and for merge keys);
+    since the dumper writes no aliases, editing one service through such a
+    shared object would silently change the others too."""
+    if isinstance(node, dict):
+        return {key: _unshare(value) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_unshare(value) for value in node]
+    return node
+
+
 def load_compose_yaml(path):
     """Parse a compose/override file ({} if empty)."""
     with open(path, encoding="utf-8") as f:
         data = yaml.load(f, Loader=_ComposeLoader)  # noqa: S506 (SafeLoader)
-    return data if isinstance(data, dict) else {}
+    return _unshare(data) if isinstance(data, dict) else {}
 
 
 def dump_compose_yaml(data):
@@ -471,15 +530,21 @@ def dump_compose_yaml(data):
                      sort_keys=False, allow_unicode=True, width=4096)
 
 
-def _write_atomic(path, text):
-    """Replace a file in one step, so a crash never leaves it half-written."""
+def _write_atomic(path, data, mode=None):
+    """Replace a file in one step, so a crash never leaves it half-written.
+    data: text or bytes. mode: permission bits (default: those of the file
+    being replaced, or the umask default for a new one)."""
     path = Path(path)
+    if isinstance(data, str):
+        data = data.encode("utf-8")
     fd, tmp = tempfile.mkstemp(dir=str(path.parent),
                                prefix=f".{path.name}.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        if path.exists():
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        elif path.exists():
             shutil.copymode(str(path), tmp)
         else:
             umask = os.umask(0)
@@ -502,6 +567,11 @@ GIB = 1024 ** 3
 MIB = 1024 ** 2
 
 MOUNT_MODE_IDS = ("rw", "ro", "masked", "main_only")
+# Internal folder mode: a subfolder that "Unmask" shows again although the
+# main compose file hides it. Rendered as a real mount that follows the
+# folder above it; never offered in the UI.
+LIFT = "lift"
+_MODE_RANK = {"rw": 3, "ro": 2, "main_only": 1, "masked": 0}
 
 # Top-level key in the override (tool state) and in the main compose file
 # (container paths of folders that were made permanently hidden).
@@ -512,6 +582,19 @@ OVERRIDE_HEADER = (
     "# Generated by Docker-Shell — do not edit by hand, changes are overwritten.\n"
     "# \"Reset project\" in the tool (or deleting this file) returns the\n"
     "# project to its main compose file.\n")
+
+# Copy of the main compose file from before Docker-Shell first rewrote it.
+BACKUP_NAME = ".docker_shell_compose_orig"
+# The same, made by Docker-Shell <= 1.3. Only those versions also wrote
+# network isolation into the main compose file, so only a backup of this
+# name can be evidence of that (see legacy_network_services).
+LEGACY_BACKUP_NAME = ".docker_shell_compose_bak"
+# An override file of the user, set aside while Docker-Shell's own is active
+OVERRIDE_BACKUP_NAME = ".docker_shell_override_bak"
+
+LOCK_TIMEOUT = 150   # seconds to wait for another window changing the project
+_LABEL = "com.docker.compose."
+_UNREADABLE = object()
 
 
 def _logging_default():
@@ -538,6 +621,42 @@ def format_memory(num_bytes):
     return str(num_bytes)
 
 
+# Compose replaces $VARIABLES in every value of a compose file — also in
+# the x- sections. A literal path therefore has to be written with its
+# dollar signs doubled, and `docker compose config` prints them doubled.
+
+def _esc(text):
+    """Literal text as a compose value."""
+    return str(text).replace("$", "$$")
+
+
+def _unesc(text):
+    """Compose value (variables already resolved) as literal text."""
+    return str(text).replace("$$", "$")
+
+
+def _has_variable(text):
+    return "$" in str(text).replace("$$", "")
+
+
+def _volume_entry(source, dest, read_only=False):
+    """Compose volume entry that bind-mounts the literal path `source` at
+    `dest`. The short "source:dest[:ro]" form where it is unambiguous.
+
+    A path that contains a colon needs the long form — and with it
+    `create_host_path: false`: otherwise Compose hands the mount to Docker
+    as a "source:dest" string again, which Docker cannot take apart. (The
+    host folder always exists here, so nothing is lost by that.)"""
+    source, dest = str(source), str(dest)
+    if ":" in source or ":" in dest:
+        entry = {"type": "bind", "source": _esc(source), "target": _esc(dest)}
+        if read_only:
+            entry["read_only"] = True
+        entry["bind"] = {"create_host_path": False}
+        return entry
+    return _esc(f"{source}:{dest}" + (":ro" if read_only else ""))
+
+
 class ForeignOverrideError(Exception):
     """The project has an override file that Docker-Shell did not write.
 
@@ -550,6 +669,12 @@ class ForeignOverrideError(Exception):
         self.path = Path(path)
 
 
+class UnclearOverrideError(ForeignOverrideError):
+    """The override file has the shape of one written by Docker-Shell
+    <= 1.3, but nothing in it proves that — the user could have written the
+    same. Whose file it is has to be asked."""
+
+
 class DockerBackend:
     """All Docker operations via CLI. No docker-py needed.
 
@@ -560,21 +685,31 @@ class DockerBackend:
     state on every change. Because Compose merges volumes by container
     path, only the managed folders need to appear there — everything else
     keeps coming from the main compose file untouched.
+
+    Every change follows the same path: work out the new files, let
+    Compose check exactly the combination that will be active, and only
+    then replace them — under a per-project lock, and with the previous
+    files put back if anything fails on the way.
     """
 
     def __init__(self):
         self.uid_gid = f"{os.getuid()}:{os.getgid()}"
+        self.lock_timeout = LOCK_TIMEOUT
         self._volume_cache = {}
+        self._projects = {}     # compose dir -> how the project is running
+        self._locks = {}        # compose dir -> [fd, depth]
+        self._open_tx = set()   # compose dirs with a transaction in progress
+        self._claimed = set()   # override files confirmed as Docker-Shell's
 
     # ── Helpers ────────────────────────────────────────────────
 
     @staticmethod
-    def _run(cmd, timeout=30, cwd=None):
+    def _run(cmd, timeout=30, cwd=None, stdin=None):
         """subprocess.run wrapper -> (stdout_str, stderr_str, returncode)"""
         try:
             r = subprocess.run(
                 cmd, capture_output=True, text=True,
-                timeout=timeout, cwd=cwd,
+                timeout=timeout, cwd=cwd, input=stdin,
             )
             return r.stdout.strip(), r.stderr.strip(), r.returncode
         except subprocess.TimeoutExpired:
@@ -585,14 +720,15 @@ class DockerBackend:
     @staticmethod
     def _backup_path(compose_dir):
         """Copy of the main compose file from before Docker-Shell first
-        rewrote it."""
-        return Path(compose_dir) / ".docker_shell_compose_bak"
+        rewrote it. A copy made by version 1.3 or older keeps that role."""
+        legacy = Path(compose_dir) / LEGACY_BACKUP_NAME
+        return legacy if legacy.exists() else Path(compose_dir) / BACKUP_NAME
 
     @staticmethod
     def override_backup_path(compose_dir):
         """Where an override file of the user is kept while Docker-Shell's
         own override is in place."""
-        return Path(compose_dir) / ".docker_shell_override_bak"
+        return Path(compose_dir) / OVERRIDE_BACKUP_NAME
 
     @staticmethod
     def _require_compose_file(compose_dir):
@@ -601,6 +737,256 @@ class DockerBackend:
             raise FileNotFoundError(
                 tr("No compose file found in {}").format(compose_dir))
         return path
+
+    @staticmethod
+    def _override_path(compose_dir):
+        """The override file Compose loads for this project or, if there is
+        none yet, the name a new one gets. None without a compose file."""
+        existing = find_override_files(compose_dir)
+        if existing:
+            return existing[0]
+        base = find_compose_file(compose_dir)
+        return override_path_for(base) if base else None
+
+    # ── The running project ────────────────────────────────────
+    #
+    # `docker compose` only talks about the same project as the running
+    # containers if it is called the way they were started: same project
+    # name, same compose files, same env file, and with the profiles of
+    # the services that run. All of that is on the containers' labels.
+
+    @staticmethod
+    def _empty_info():
+        return {"names": [], "config_files": [], "env_files": [], "running": []}
+
+    @staticmethod
+    def _note_container(info, data):
+        labels = (data.get("Config") or {}).get("Labels") or {}
+        name = labels.get(_LABEL + "project")
+        if name and name not in info["names"]:
+            info["names"].append(name)
+        base = labels.get(_LABEL + "project.working_dir") or ""
+        for label, field in (("project.config_files", "config_files"),
+                             ("project.environment_file", "env_files")):
+            for item in (labels.get(_LABEL + label) or "").split(","):
+                if item:
+                    item = os.path.join(base, item)   # absolute stays as is
+                    if item not in info[field]:
+                        info[field].append(item)
+        service = labels.get(_LABEL + "service")
+        if (service and service not in info["running"]
+                and (data.get("State") or {}).get("Running")
+                and str(labels.get(_LABEL + "oneoff")).lower() != "true"):
+            info["running"].append(service)
+
+    def _project_info(self, compose_dir, refresh=False):
+        """How the project of this directory is running, from the labels
+        of its containers: names, config_files, env_files, running."""
+        key = str(compose_dir)
+        if not refresh and key in self._projects:
+            return self._projects[key]
+        info = self._empty_info()
+        out, _, rc = self._run(
+            ["docker", "ps", "-aq", "--filter",
+             f"label={_LABEL}project.working_dir={compose_dir}"])
+        ids = out.split() if rc == 0 else []
+        if ids:
+            out, _, _ = self._run(["docker", "inspect"] + ids)
+            try:
+                items = json.loads(out)
+            except ValueError:
+                items = []
+            for data in items if isinstance(items, list) else []:
+                if isinstance(data, dict):
+                    self._note_container(info, data)
+        self._projects[key] = info
+        return info
+
+    def _compose_cmd(self, compose_dir, *args, files=(), all_profiles=False):
+        """`docker compose` command line for the project as it is running."""
+        info = self._project_info(compose_dir)
+        cmd = ["docker", "compose"]
+        if len(info["names"]) == 1:
+            cmd += ["-p", info["names"][0]]
+        for env_file in info["env_files"]:
+            if os.path.isfile(env_file):
+                cmd += ["--env-file", env_file]
+        if all_profiles:
+            cmd += ["--profile", "*"]
+        for path in files:
+            cmd += ["-f", str(path)]
+        return cmd + list(args)
+
+    def _check_project(self, compose_dir):
+        """Refuse to change a project that Docker-Shell's files would not
+        reach: Compose loads the override automatically only next to the
+        default compose file, and only the first override it finds."""
+        base = self._require_compose_file(compose_dir)
+        info = self._project_info(compose_dir)
+        if len(info["names"]) > 1:
+            raise ValueError(tr(
+                "More than one Compose project runs from this folder ({}). "
+                "Docker-Shell cannot tell which one to change.").format(
+                    ", ".join(sorted(info["names"]))))
+        allowed = {os.path.realpath(base)} | {
+            os.path.realpath(Path(compose_dir) / name)
+            for name in OVERRIDE_NAMES}
+        other = [f for f in info["config_files"]
+                 if os.path.realpath(f) not in allowed]
+        if other:
+            raise ValueError(tr(
+                "This project was started with compose files Docker-Shell "
+                "does not manage:\n{}\n\nOnly projects that run from the "
+                "default compose file of their folder (plus its override "
+                "file) can be changed.").format("\n".join(other)))
+        overrides = find_override_files(compose_dir)
+        if len(overrides) > 1:
+            raise ValueError(tr(
+                "This project has more than one override file:\n{}\n\n"
+                "Compose only loads the first one. Keep a single override "
+                "file and try again.").format(
+                    "\n".join(str(p) for p in overrides)))
+
+    # ── Locking and undo ───────────────────────────────────────
+
+    @contextlib.contextmanager
+    def _locked(self, compose_dir):
+        """Exclusive access to the project's files across all Docker-Shell
+        windows (advisory lock on the project directory)."""
+        key = os.path.realpath(str(compose_dir))
+        held = self._locks.get(key)
+        if held:
+            held[1] += 1
+            try:
+                yield
+            finally:
+                held[1] -= 1
+            return
+        fd = os.open(key, os.O_RDONLY)
+        try:
+            deadline = time.monotonic() + self.lock_timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(tr(
+                            "Another Docker-Shell window is changing this "
+                            "project right now. Try again in a moment."))
+                    time.sleep(0.1)
+            self._locks[key] = [fd, 1]
+            try:
+                yield
+            finally:
+                del self._locks[key]
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _snapshot(compose_dir):
+        """Content of every file Docker-Shell may touch in the project."""
+        names = (COMPOSE_NAMES + OVERRIDE_NAMES
+                 + (BACKUP_NAME, LEGACY_BACKUP_NAME, OVERRIDE_BACKUP_NAME))
+        snapshot = {}
+        for name in names:
+            path = Path(compose_dir) / name
+            try:
+                if path.is_file():
+                    snapshot[path] = (path.read_bytes(),
+                                      path.stat().st_mode & 0o7777)
+                else:
+                    snapshot[path] = None
+            except OSError:
+                snapshot[path] = _UNREADABLE
+        return snapshot
+
+    def _restore(self, snapshot):
+        """Put the files back exactly as they were. Returns True if any of
+        them had changed."""
+        changed = False
+        for path, before in snapshot.items():
+            if before is _UNREADABLE:
+                continue
+            try:
+                now = path.read_bytes() if path.is_file() else None
+            except OSError:
+                continue
+            if before is None:
+                if now is not None:
+                    path.unlink()
+                    changed = True
+            elif now != before[0]:
+                _write_atomic(path, before[0], mode=before[1])
+                changed = True
+        self._volume_cache.clear()
+        if changed:
+            log.info("Project files restored: %s",
+                     next(iter(snapshot)).parent if snapshot else "")
+        return changed
+
+    @contextlib.contextmanager
+    def _transaction(self, compose_dir):
+        """Lock the project; if the block fails, undo every file change it
+        made. Nested use joins the outermost transaction."""
+        key = os.path.realpath(str(compose_dir))
+        with self._locked(compose_dir):
+            if key in self._open_tx:
+                yield
+                return
+            snapshot = self._snapshot(compose_dir)
+            self._open_tx.add(key)
+            try:
+                yield
+            except BaseException:
+                try:
+                    self._restore(snapshot)
+                except OSError:
+                    log.exception("Could not restore the project files")
+                raise
+            finally:
+                self._open_tx.discard(key)
+
+    def run_and_apply(self, compose_dir, change=None, override=None):
+        """Run `change()` — a callable that edits the project through this
+        backend — and bring the project up. All or nothing: if the change
+        or the start fails, the files are put back as they were and the
+        project is started from them again.
+
+        override: what to do with an existing override file first
+            "adopt" — it is the user's: set it aside (see
+                      adopt_foreign_override)
+            "claim" — it was written by an older Docker-Shell: take it over
+
+        Returns (success: bool, error_message: str | None)
+        """
+        with self._locked(compose_dir):
+            snapshot = self._snapshot(compose_dir)
+            try:
+                self._check_project(compose_dir)
+                if override == "adopt":
+                    self.adopt_foreign_override(compose_dir)
+                elif override == "claim":
+                    self.claim_override(compose_dir)
+                if change:
+                    change()
+            except BaseException:
+                self._restore(snapshot)
+                raise
+            success, err = self.apply_compose(compose_dir)
+            if success:
+                return True, None
+            if self._restore(snapshot):
+                restored, err2 = self.apply_compose(compose_dir)
+                if restored:
+                    err += "\n\n" + tr(
+                        "The previous configuration was restored.")
+                else:
+                    err += "\n\n" + tr(
+                        "The project files were restored, but the containers "
+                        "could not be started again:\n{}").format(err2)
+            return False, err
 
     # ── Main compose file (read side) ──────────────────────────
 
@@ -615,34 +1001,27 @@ class DockerBackend:
             log.warning("Cannot read %s: %s", path, e)
             return {}
 
-    def _main_services(self, compose_dir):
-        """{service name: config dict} as written in the main compose file."""
-        services = self._main_raw(compose_dir).get("services")
+    def _main_services(self, compose_dir, doc=None):
+        """{service name: config dict} as written in the main compose file
+        (or in the given compose document)."""
+        if doc is None:
+            doc = self._main_raw(compose_dir)
+        services = doc.get("services")
         if not isinstance(services, dict):
             return {}
         return {str(name): (conf if isinstance(conf, dict) else {})
                 for name, conf in services.items()}
 
-    def _main_mapping(self, compose_dir, service_name):
-        """host folder -> container path of folders that were made
-        permanently hidden. The main compose file mounts the sacrificial
-        folder at those paths, so the real folder is not visible in its
-        volumes list any more and has to be remembered separately."""
-        meta = self._main_raw(compose_dir).get(STATE_KEY)
-        masked = meta.get("masked") if isinstance(meta, dict) else None
-        entries = masked.get(service_name) if isinstance(masked, dict) else None
-        if not isinstance(entries, dict):
-            return {}
-        return {str(h): _norm_dest(d) for h, d in entries.items()}
-
     @staticmethod
     def _vol_src_dest(vol):
-        """(source, dest) of a compose volume entry (short or long syntax)."""
+        """(source, dest) of a volume entry as written (short or long
+        syntax, escaped dollar signs undone, variables NOT resolved)."""
         if isinstance(vol, str):
             parts = vol.split(":")
-            return parts[0], parts[1] if len(parts) > 1 else ""
+            return _unesc(parts[0]), _unesc(parts[1]) if len(parts) > 1 else ""
         if isinstance(vol, dict):
-            return str(vol.get("source") or ""), str(vol.get("target") or "")
+            return (_unesc(vol.get("source") or ""),
+                    _unesc(vol.get("target") or ""))
         return "", ""
 
     @staticmethod
@@ -662,36 +1041,56 @@ class DockerBackend:
         except OSError:
             return None
 
+    @staticmethod
+    def _model_entry(vol):
+        """(type, source, target, read_only) of a volume in the model that
+        `docker compose config` prints, or None."""
+        if not isinstance(vol, dict) or not vol.get("target"):
+            return None
+        kind = str(vol.get("type") or "volume")
+        source = _unesc(vol.get("source") or "")
+        if kind == "bind":
+            if not source:
+                return None
+            try:
+                source = str(Path(source).resolve())
+            except OSError:
+                return None
+        return kind, source, _norm_dest(_unesc(vol["target"])), bool(
+            vol.get("read_only"))
+
     def _resolved_volumes(self, compose_dir, path):
-        """Bind mounts of the main compose file as Compose itself resolves
-        them (`docker compose config`): ${VARIABLES}, .env, ~ and relative
-        paths come out exactly as at runtime. None if Compose cannot tell."""
+        """Bind mounts of one compose file as Compose itself resolves them
+        (`docker compose config`): ${VARIABLES}, .env, ~ and relative
+        paths come out exactly as at runtime.
+
+        Returns {"binds": [(service, source, target, read_only)],
+                 "services": {names}} — or None if Compose cannot tell."""
         key = str(path)
+        info = self._project_info(compose_dir)
         stamp = (self._file_stamp(path),
-                 self._file_stamp(Path(compose_dir) / ".env"))
+                 self._file_stamp(Path(compose_dir) / ".env"),
+                 tuple(self._file_stamp(f) for f in info["env_files"]))
         cached = self._volume_cache.get(key)
         if cached and cached[0] == stamp:
             return cached[1]
 
         out, err, rc = self._run(
-            ["docker", "compose", "-f", str(path), "config",
-             "--format", "json"],
+            self._compose_cmd(compose_dir, "config", "--format", "json",
+                              files=[path], all_profiles=True),
             timeout=30, cwd=str(compose_dir))
         result = None
         if rc == 0:
             try:
                 services = json.loads(out).get("services") or {}
-                result = []
+                binds = []
                 for sname, sconf in services.items():
                     for vol in (sconf or {}).get("volumes") or []:
-                        if (isinstance(vol, dict)
-                                and vol.get("type") == "bind"
-                                and vol.get("source") and vol.get("target")):
-                            result.append((
-                                sname,
-                                str(Path(vol["source"]).resolve()),
-                                _norm_dest(vol["target"])))
-            except (ValueError, AttributeError, TypeError, OSError):
+                        entry = self._model_entry(vol)
+                        if entry and entry[0] == "bind":
+                            binds.append((sname,) + entry[1:])
+                result = {"binds": binds, "services": set(services)}
+            except (ValueError, AttributeError, TypeError):
                 result = None
         elif rc != -2:
             log.warning("docker compose config failed for %s: %s", path,
@@ -699,115 +1098,255 @@ class DockerBackend:
         self._volume_cache[key] = (stamp, result)
         return result
 
-    def _parsed_volumes(self, compose_dir, path):
-        """Fallback for _resolved_volumes: read the bind mounts straight from
-        the file. Entries that need variable interpolation are skipped."""
+    @staticmethod
+    def _raw_entry(compose_dir, vol):
+        """(type, source, target, read_only) of a volume entry read without
+        Compose's help; None if that needs variables to be resolved."""
+        if isinstance(vol, dict):
+            kind = str(vol.get("type") or "volume")
+            src = str(vol.get("source") or "")
+            dest = str(vol.get("target") or "")
+        elif isinstance(vol, str):
+            parts = vol.split(":")
+            if len(parts) < 2:
+                return None    # anonymous volume
+            src, dest = parts[0], parts[1]
+            kind = "bind" if src.startswith(("/", ".", "~")) else "volume"
+        else:
+            return None
+        if not dest or _has_variable(src) or _has_variable(dest):
+            return None
+        src, dest = _unesc(src), _norm_dest(_unesc(dest))
+        if kind == "bind":
+            if not src:
+                return None
+            src = os.path.expanduser(src)
+            if not os.path.isabs(src):
+                src = str(Path(compose_dir) / src)
+            try:
+                src = str(Path(src).resolve())
+            except OSError:
+                return None
+        return kind, src, dest, DockerBackend._vol_is_ro(vol)
+
+    def _parsed_binds(self, compose_dir, doc, only=None):
+        """Fallback for _resolved_volumes: read the bind mounts straight
+        from a compose document. Entries that need variables are skipped."""
         result = []
-        for sname, sconf in self._main_services(compose_dir).items():
+        for sname, sconf in self._main_services(compose_dir, doc).items():
+            if only is not None and sname not in only:
+                continue
             for vol in sconf.get("volumes") or []:
-                if isinstance(vol, dict) and vol.get("type") not in (None, "bind"):
-                    continue
-                src, dest = self._vol_src_dest(vol)
-                if not src or not dest or "$" in src:
-                    continue
-                src = os.path.expanduser(src)
-                if not os.path.isabs(src):
-                    if not src.startswith("."):
-                        continue  # named volume, no host path
-                    src = str(Path(compose_dir) / src)
-                try:
-                    result.append((sname, str(Path(src).resolve()),
-                                   _norm_dest(dest)))
-                except OSError:
-                    continue
+                entry = self._raw_entry(compose_dir, vol)
+                if entry and entry[0] == "bind":
+                    result.append((sname,) + entry[1:])
         return result
 
-    def _compose_volumes(self, compose_dir, service_name=None, quick=False):
-        """Bind-mount entries (host_src, container_dest) of the MAIN compose
-        file only (never the override). service_name=None -> all services.
+    def _file_binds(self, compose_dir, path, quick=False):
+        """[(service, source, target, read_only)] — the bind mounts of one
+        compose file.
 
         quick=True skips the call to Compose and reads the file directly —
         good enough for the container list, where one `docker compose
         config` per running project would make the window open slowly."""
-        path = find_compose_file(compose_dir)
+        try:
+            doc = load_compose_yaml(path)
+        except (OSError, yaml.YAMLError):
+            doc = {}
+        resolved = None if quick else self._resolved_volumes(compose_dir, path)
+        if resolved is None:
+            return self._parsed_binds(compose_dir, doc)
+        # A service Compose left out (older versions do not know the
+        # all-profiles wildcard) is read from the file instead
+        missing = [name for name in self._main_services(compose_dir, doc)
+                   if name not in resolved["services"]]
+        return resolved["binds"] + self._parsed_binds(compose_dir, doc, missing)
+
+    def _compose_volumes(self, compose_dir, service_name=None, quick=False,
+                         path=None):
+        """Bind-mount entries (host_src, container_dest) of the MAIN compose
+        file only (never the override). service_name=None -> all services."""
+        path = path or find_compose_file(compose_dir)
         if not path:
             log.warning("No compose file in %s", compose_dir)
             return []
-        volumes = None if quick else self._resolved_volumes(compose_dir, path)
-        if volumes is None:
-            volumes = self._parsed_volumes(compose_dir, path)
-        return [(src, dest) for sname, src, dest in volumes
+        return [(src, dest)
+                for sname, src, dest, _ in self._file_binds(compose_dir, path,
+                                                            quick)
                 if service_name is None or sname == service_name]
+
+    def _resolve_entries(self, compose_dir, doc, service_name):
+        """[(entry as written, resolved)] for the volumes of one service of
+        a compose document; resolved = (type, source, target, read_only)
+        as Compose reads that entry, None if it cannot be told.
+
+        Editing a compose file needs to know which written entry stands
+        for which mount — with ${VARIABLES} and relative paths in play only
+        Compose can say. Each entry is therefore resolved on its own, as
+        the only volume of a throwaway service."""
+        services = doc.get("services") if isinstance(doc, dict) else None
+        svc = services.get(service_name) if isinstance(services, dict) else None
+        raw = list(svc.get("volumes") or []) if isinstance(svc, dict) else []
+        if not raw:
+            return []
+        probe = {"services": {
+            f"e{i}": {"image": "scratch", "volumes": [vol]}
+            for i, vol in enumerate(raw)}}
+        if isinstance(doc.get("volumes"), dict):
+            probe["volumes"] = doc["volumes"]
+        out, _, rc = self._run(
+            self._compose_cmd(compose_dir, "config", "--format", "json",
+                              files=["-"]),
+            timeout=30, cwd=str(compose_dir), stdin=dump_compose_yaml(probe))
+        resolved = {}
+        if rc == 0:
+            try:
+                model = json.loads(out).get("services") or {}
+                for i in range(len(raw)):
+                    vols = (model.get(f"e{i}") or {}).get("volumes") or []
+                    if len(vols) == 1:
+                        resolved[i] = self._model_entry(vols[0])
+            except (ValueError, AttributeError, TypeError):
+                resolved = {}
+        return [(vol, resolved.get(i) or self._raw_entry(compose_dir, vol))
+                for i, vol in enumerate(raw)]
+
+    @staticmethod
+    def _noted_mapping(doc, service_name):
+        """[(host folder, container path)] as noted under ``x-docker-shell``
+        in a main compose document."""
+        pairs = []
+        meta = doc.get(STATE_KEY)
+        masked = meta.get("masked") if isinstance(meta, dict) else None
+        entries = masked.get(service_name) if isinstance(masked, dict) else None
+        if isinstance(entries, dict):
+            for host, dests in entries.items():
+                for dest in dests if isinstance(dests, list) else [dests]:
+                    if dest:
+                        pairs.append((str(host), _norm_dest(_unesc(dest))))
+        return pairs
+
+    def _main_mapping(self, compose_dir, service_name, doc=None, path=None,
+                      quick=False):
+        """[(host folder, container path)] of folders that the main compose
+        file hides permanently. It mounts the sacrificial folder at those
+        paths, so the real folder is not visible in its volumes list any
+        more and has to be remembered separately (``x-docker-shell``)."""
+        if doc is None:
+            doc = self._main_raw(compose_dir)
+        pairs = self._noted_mapping(doc, service_name)
+
+        # Docker-Shell <= 1.3 left no such note when it hid a folder
+        # permanently. The copy of the original compose file still shows
+        # what was mounted at that container path.
+        path = path or find_compose_file(compose_dir)
+        backup = self._backup_path(compose_dir)
+        if path and backup.is_file():
+            known = {dest for _, dest in pairs}
+            hidden = [dest for sname, src, dest, _
+                      in self._file_binds(compose_dir, path, quick)
+                      if sname == service_name and is_mask_source(src)
+                      and dest not in known]
+            if hidden:
+                for sname, src, dest, _ in self._file_binds(
+                        compose_dir, backup, quick):
+                    if (sname == service_name and dest in hidden
+                            and not is_mask_source(src)):
+                        pairs.append((src, dest))
+        return pairs
 
     # ── Container path resolution ──────────────────────────────
 
     @staticmethod
-    def _match_dest(candidates, target):
-        """Container path of the host folder `target`, given (host, dest)
-        pairs: an exact host match wins, otherwise the deepest host folder
-        that contains the target."""
-        best = None
-        for src, dest in candidates:
-            if not src:
-                continue
-            src_path = Path(src)
-            dest = _norm_dest(dest)
-            if target == src_path:
-                return dest
-            try:
-                rel = target.relative_to(src_path)
-            except ValueError:
-                continue
-            depth = len(src_path.parts)
-            if best is None or depth > best[0]:
-                best = (depth, f"{dest.rstrip('/')}/{rel.as_posix()}")
-        return best[1] if best else None
+    def _derive(src, dest, target):
+        """Container path of the host folder `target` through the mount
+        src -> dest; None if that mount does not contain it."""
+        try:
+            rel = target.relative_to(Path(str(src)))
+        except ValueError:
+            return None
+        dest = _norm_dest(dest)
+        if rel.as_posix() == ".":
+            return dest
+        return f"{dest.rstrip('/')}/{rel.as_posix()}"
 
-    def resolve_container_dest(self, compose_dir, service_name, host_folder,
-                               quick=False):
-        """Container path of the host folder according to the main compose
-        file (also for subpaths of a mounted volume). None if unknown.
+    @classmethod
+    def _dests_of(cls, pairs, target):
+        """ALL container paths under which the host folder `target` is
+        visible, given (host, dest) mounts. A folder can be mounted more
+        than once, and it is also reachable through every mount of a
+        folder above it. Exact mounts come first, then the closest parent.
+
+        A path is left out if a deeper mount puts something else there."""
+        pairs = [(Path(str(s)), _norm_dest(d)) for s, d in pairs if s and d]
+        pairs.sort(key=lambda p: (p[0] != target, -len(p[0].parts)))
+        found = []
+        for src, dest in pairs:
+            derived = cls._derive(src, dest, target)
+            if not derived or derived in found:
+                continue
+            shadowed = any(
+                len(d2) > len(dest)
+                and (d2 == derived or _is_under(derived, d2))
+                and cls._derive(s2, d2, target) != derived
+                for s2, d2 in pairs)
+            if not shadowed:
+                found.append(derived)
+        return found
+
+    def resolve_container_dests(self, compose_dir, service_name, host_folder,
+                                quick=False):
+        """Container paths of the host folder according to the main compose
+        file (also for subpaths of a mounted volume). [] if unknown.
 
         Deliberately NOT from docker inspect: while a folder is masked, the
         live mount points to the sacrificial folder and the mapping would
         be lost. The main compose file stays stable."""
         target = Path(str(host_folder)).resolve()
-        candidates = [
-            (src, dest)
-            for src, dest in self._compose_volumes(compose_dir, service_name,
-                                                   quick=quick)
-            if not is_mask_source(src)]
-        candidates += list(self._main_mapping(compose_dir, service_name).items())
-        return self._match_dest(candidates, target)
+        pairs = [(src, dest)
+                 for src, dest in self._compose_volumes(compose_dir,
+                                                        service_name,
+                                                        quick=quick)
+                 if not is_mask_source(src)]
+        pairs += self._main_mapping(compose_dir, service_name, quick=quick)
+        return self._dests_of(pairs, target)
+
+    def resolve_container_dest(self, compose_dir, service_name, host_folder,
+                               quick=False):
+        """First container path of the host folder, or None."""
+        dests = self.resolve_container_dests(compose_dir, service_name,
+                                             host_folder, quick=quick)
+        return dests[0] if dests else None
 
     @classmethod
-    def _state_dest(cls, state, service_name, target):
-        """Container path of a folder Docker-Shell manages itself (state in
-        the override) — this is what keeps folders that are not in the main
-        compose file resolvable while they are masked."""
+    def _state_dests(cls, state, service_name, target):
+        """Container paths of a folder Docker-Shell manages itself (state
+        in the override) — this is what keeps folders that are not in the
+        main compose file resolvable while they are masked."""
         svc = state["services"].get(service_name) or {}
-        candidates = [(info.get("host"), dest)
-                      for dest, info in (svc.get("folders") or {}).items()]
-        candidates += list(state["mounts"].items())
-        return cls._match_dest(candidates, target)
+        pairs = [(info.get("host"), dest)
+                 for dest, info in (svc.get("folders") or {}).items()]
+        pairs += list(state["mounts"].items())
+        return cls._dests_of(pairs, target)
 
     def resolve_dest_any(self, compose_dir, service_name, host_folder,
                          quick=False):
         """Container path of the host folder: main compose first, then the
         folders managed by Docker-Shell. None if unknown."""
         target = Path(str(host_folder)).resolve()
-        return (self.resolve_container_dest(compose_dir, service_name, target,
-                                            quick=quick)
-                or self._state_dest(self._read_state(compose_dir),
-                                    service_name, target))
+        dests = (self.resolve_container_dests(compose_dir, service_name,
+                                              target, quick=quick)
+                 or self._state_dests(self._read_state(compose_dir),
+                                      service_name, target))
+        return dests[0] if dests else None
 
-    @staticmethod
-    def _live_dest(mounts, target):
-        """Container path under which the host folder is bind-mounted in the
-        running container right now (docker inspect), or None. Last resort
-        for mounts the compose file does not explain; the sacrificial
-        folder never counts."""
-        best = None
+    @classmethod
+    def _live_dests(cls, mounts, target):
+        """Container paths under which the host folder is bind-mounted in
+        the running container right now (docker inspect). Last resort for
+        mounts the compose file does not explain; the sacrificial folder
+        never counts."""
+        pairs = []
         for m in mounts or []:
             if m.get("Type") not in (None, "bind"):
                 continue
@@ -815,17 +1354,10 @@ class DockerBackend:
             if not src or is_mask_source(src):
                 continue
             try:
-                src_path = Path(src).resolve()
-                rel = target.relative_to(src_path)
-            except (ValueError, OSError):
+                pairs.append((str(Path(src).resolve()), m.get("Destination")))
+            except OSError:
                 continue
-            depth = len(src_path.parts)
-            if best is None or depth > best[0]:
-                dest = _norm_dest(m.get("Destination"))
-                if rel.as_posix() != ".":
-                    dest = f"{dest.rstrip('/')}/{rel.as_posix()}"
-                best = (depth, dest)
-        return best[1] if best else None
+        return cls._dests_of(pairs, target)
 
     # ── State (stored in the override file) ────────────────────
 
@@ -835,96 +1367,155 @@ class DockerBackend:
 
     def _read_override(self, compose_dir):
         """(path, parsed dict) of the override file, or (None, {})."""
-        base = find_compose_file(compose_dir)
-        if not base:
+        ov_path = self._override_path(compose_dir)
+        if not ov_path:
             return None, {}
-        ov_path = override_path_for(base)
         if not ov_path.exists():
             return ov_path, {}
         return ov_path, load_compose_yaml(ov_path)
 
-    @staticmethod
-    def _is_legacy_override(data):
-        """Was this override written by Docker-Shell <= 1.3 (which did not
-        always leave its x-docker-shell marker)? Those files hold exactly
-        the keys the tool generated, with its fixed logging block."""
+    def _has_legacy_shape(self, data):
+        """Could Docker-Shell <= 1.3 have written this override? Those
+        files hold exactly the keys the tool generated, with the user's
+        own UID/GID and its fixed logging block."""
         services = data.get("services")
         if not isinstance(services, dict) or not services:
             return False
         if not set(data) <= {"services", STATE_KEY}:
+            return False
+        meta = data.get(STATE_KEY)
+        if meta is not None and not (isinstance(meta, dict)
+                                     and set(meta) <= {"mounts"}):
             return False
         for conf in services.values():
             if not isinstance(conf, dict):
                 return False
             if not set(conf) <= {"user", "logging", "volumes", "deploy"}:
                 return False
-            if "user" not in conf or conf.get("logging") != _logging_default():
+            if str(conf.get("user")) != self.uid_gid \
+                    or conf.get("logging") != _logging_default():
                 return False
+            volumes = conf.get("volumes", [])
+            if not isinstance(volumes, list) \
+                    or not all(isinstance(v, str) for v in volumes):
+                return False
+            deploy = conf.get("deploy")
+            if deploy is not None:
+                try:
+                    limits = deploy["resources"]["limits"]
+                    if (set(deploy) != {"resources"}
+                            or set(deploy["resources"]) != {"limits"}
+                            or set(limits) != {"memory"}):
+                        return False
+                except (KeyError, TypeError):
+                    return False
         return True
 
-    def _classify_override(self, data):
-        """'empty' | 'current' | 'legacy' | 'foreign'"""
+    def _has_legacy_proof(self, data):
+        """Something only Docker-Shell writes: its own top-level key, or a
+        mount of the sacrificial folder."""
+        if STATE_KEY in data:
+            return True
+        for conf in data["services"].values():
+            for vol in conf.get("volumes") or []:
+                if is_mask_source(os.path.expanduser(self._vol_src_dest(vol)[0])):
+                    return True
+        return False
+
+    def _classify_override(self, data, path=None):
+        """'empty' | 'current' | 'legacy' | 'unclear' | 'foreign'
+
+        current: written by this version (state marker).
+        legacy:  written by Docker-Shell <= 1.3, beyond doubt.
+        unclear: looks like a <= 1.3 file, but the user could have written
+                 the very same — never treated as ours without asking.
+        """
         if not data:
             return "empty"
         meta = data.get(STATE_KEY)
         if isinstance(meta, dict) and isinstance(meta.get("version"), int) \
                 and meta["version"] >= STATE_VERSION:
             return "current"
-        if self._is_legacy_override(data):
+        if not self._has_legacy_shape(data):
+            return "foreign"
+        if self._has_legacy_proof(data):
             return "legacy"
-        return "foreign"
+        if path is not None and os.path.realpath(str(path)) in self._claimed:
+            return "legacy"
+        return "unclear"
 
-    def _load_state(self, compose_dir):
-        """State of the project. Raises ForeignOverrideError if there is an
-        override file that Docker-Shell did not write."""
-        base = find_compose_file(compose_dir)
-        if not base:
-            return self._empty_state()
-        ov_path = override_path_for(base)
-        if not ov_path.exists():
+    def override_kind(self, compose_dir):
+        """(kind, path) of the project's override file — see
+        _classify_override; ('none', path or None) if there is no file."""
+        ov_path = self._override_path(compose_dir)
+        if not ov_path or not ov_path.exists():
+            return "none", ov_path
+        try:
+            return self._classify_override(load_compose_yaml(ov_path),
+                                           ov_path), ov_path
+        except (OSError, yaml.YAMLError):
+            return "foreign", ov_path
+
+    def _load_state(self, compose_dir, strict=True):
+        """State of the project.
+
+        strict (for changes): raises ForeignOverrideError if the override
+        file is not Docker-Shell's, UnclearOverrideError if that cannot be
+        told. Not strict (for display): such a file is only read."""
+        ov_path = self._override_path(compose_dir)
+        if not ov_path or not ov_path.exists():
             return self._empty_state()
         try:
             data = load_compose_yaml(ov_path)
         except (OSError, yaml.YAMLError) as e:
             log.warning("Cannot read %s: %s", ov_path, e)
-            raise ForeignOverrideError(ov_path) from e
-        kind = self._classify_override(data)
+            if strict:
+                raise ForeignOverrideError(ov_path) from e
+            return self._empty_state()
+        kind = self._classify_override(data, ov_path)
         if kind == "current":
             return self._state_from_meta(data[STATE_KEY])
-        if kind == "legacy":
+        if kind == "legacy" or (kind == "unclear" and not strict):
             return self._migrate_legacy(compose_dir, data)
-        if kind == "foreign":
+        if kind == "unclear":
+            raise UnclearOverrideError(ov_path)
+        if kind == "foreign" and strict:
             raise ForeignOverrideError(ov_path)
         return self._empty_state()
 
     def _read_state(self, compose_dir):
         """_load_state for read-only use: a foreign override simply means
         'nothing managed yet'."""
-        try:
-            return self._load_state(compose_dir)
-        except ForeignOverrideError:
-            return self._empty_state()
+        return self._load_state(compose_dir, strict=False)
 
-    def check_override(self, compose_dir):
-        """Raise ForeignOverrideError if the project's override file is not
-        Docker-Shell's own."""
-        self._load_state(compose_dir)
+    def claim_override(self, compose_dir):
+        """The user confirmed that the override file was written by an
+        older Docker-Shell: treat it as ours from now on."""
+        ov_path = self._override_path(compose_dir)
+        if ov_path:
+            self._claimed.add(os.path.realpath(str(ov_path)))
 
     def adopt_foreign_override(self, compose_dir):
         """Set the user's own override file aside so Docker-Shell can write
-        its own. "Reset project" puts it back. Returns the backup path."""
-        ov_path = override_path_for(self._require_compose_file(compose_dir))
+        its own in its place. Docker-Shell's file keeps the name, and the
+        user's file comes back under it as soon as Docker-Shell's is no
+        longer needed ("Reset project"). Returns the backup path."""
+        self._require_compose_file(compose_dir)
+        ov_path = self._override_path(compose_dir)
         backup = self.override_backup_path(compose_dir)
         if backup.exists():
             raise FileExistsError(str(backup))
-        os.replace(str(ov_path), str(backup))
+        with self._transaction(compose_dir):
+            os.replace(str(ov_path), str(backup))
+            _write_atomic(ov_path, OVERRIDE_HEADER + dump_compose_yaml(
+                {STATE_KEY: {"version": STATE_VERSION}}))
         log.info("Existing override set aside: %s -> %s", ov_path, backup)
         return backup
 
     def _state_from_meta(self, meta):
         state = self._empty_state()
         for host, dest in (meta.get("mounts") or {}).items():
-            state["mounts"][str(host)] = _norm_dest(dest)
+            state["mounts"][str(host)] = _norm_dest(_unesc(dest))
         for sname, raw in (meta.get("services") or {}).items():
             if not isinstance(raw, dict):
                 continue
@@ -936,9 +1527,11 @@ class DockerBackend:
             if raw.get("ram"):
                 svc["ram"] = str(raw["ram"])
             for dest, info in (raw.get("folders") or {}).items():
-                if isinstance(info, dict) and info.get("mode") in MOUNT_MODE_IDS:
+                if isinstance(info, dict) \
+                        and info.get("mode") in MOUNT_MODE_IDS + (LIFT,):
                     svc["folders"][_norm_dest(dest)] = {
-                        "host": str(info["host"]) if info.get("host") else None,
+                        "host": (_unesc(info["host"])
+                                 if info.get("host") else None),
                         "mode": str(info["mode"]),
                     }
             state["services"][str(sname)] = svc
@@ -948,7 +1541,8 @@ class DockerBackend:
     def _state_to_meta(state):
         meta = {"version": STATE_VERSION}
         if state["mounts"]:
-            meta["mounts"] = dict(state["mounts"])
+            meta["mounts"] = {host: _esc(dest)
+                              for host, dest in state["mounts"].items()}
         services = {}
         for sname, svc in state["services"].items():
             out = {}
@@ -960,7 +1554,9 @@ class DockerBackend:
                 out["ram"] = svc["ram"]
             if svc.get("folders"):
                 out["folders"] = {
-                    dest: {"host": info.get("host"), "mode": info["mode"]}
+                    dest: {"host": (_esc(info["host"])
+                                    if info.get("host") else None),
+                           "mode": info["mode"]}
                     for dest, info in svc["folders"].items()}
             if out:
                 services[sname] = out
@@ -982,6 +1578,7 @@ class DockerBackend:
             known += [(src, dest) for src, dest
                       in self._compose_volumes(compose_dir, sname)
                       if not is_mask_source(src)]
+            known += self._main_mapping(compose_dir, sname)
             svc = {"managed": True, "folders": {}}
             masks = []
             for vol in conf.get("volumes") or []:
@@ -1046,6 +1643,7 @@ class DockerBackend:
         (main_masks). A folder with its own setting wins over the
         generated sub-mask of a 'main folder only' parent."""
         entries = {}
+        modes = {}
         masked_roots = [d for d in main_masks if d not in folders]
         for dest in sorted(folders, key=lambda d: (d.count("/"), d)):
             if any(dest == root or _is_under(dest, root)
@@ -1053,23 +1651,43 @@ class DockerBackend:
                 continue
             info = folders[dest]
             host, mode = info.get("host"), info["mode"]
+            if mode == LIFT:
+                # Shown again by "Unmask": follows the nearest folder above
+                # it. Without one (or without the host folder — Docker
+                # would create it as root) the main file's mask stays.
+                if dest not in main_masks:
+                    continue    # the main file does not hide it any more
+                above = [d for d in modes if _is_under(dest, d)]
+                parent_mode = modes[max(above, key=len)] if above else None
+                if parent_mode in ("rw", "ro") and host and Path(host).is_dir():
+                    entries[dest] = _volume_entry(host, dest,
+                                                  parent_mode == "ro")
+                    modes[dest] = parent_mode
+                else:
+                    masked_roots.append(dest)
+                continue
+            modes[dest] = mode
             if mode == "masked" or not host:
-                entries[dest] = f"{TEMP_LEER}:{dest}:ro"
+                entries[dest] = _volume_entry(TEMP_LEER, dest, True)
                 masked_roots.append(dest)
             elif mode in ("ro", "main_only"):
-                entries[dest] = f"{host}:{dest}:ro"
+                entries[dest] = _volume_entry(host, dest, True)
                 if mode == "main_only":
                     for name in self._subfolders(host):
                         sub = f"{dest.rstrip('/')}/{name}"
-                        entries.setdefault(sub, f"{TEMP_LEER}:{sub}:ro")
+                        entries.setdefault(
+                            sub, _volume_entry(TEMP_LEER, sub, True))
             else:
-                entries[dest] = f"{host}:{dest}"
+                entries[dest] = _volume_entry(host, dest)
         return list(entries.values())
 
-    def _render_override(self, compose_dir, state):
+    def _render_override(self, compose_dir, state, main_doc=None,
+                         main_file=None):
         """Complete override document for the state, or None if there is
-        nothing to manage (the file is removed then)."""
-        main_services = self._main_services(compose_dir)
+        nothing to manage (the file is removed then). main_doc/main_file:
+        the main compose file as it will be after the change, if it is
+        being edited in the same step."""
+        main_services = self._main_services(compose_dir, main_doc)
         services = {}
         for sname, svc in state["services"].items():
             main_svc = main_services.get(sname, {})
@@ -1092,7 +1710,8 @@ class DockerBackend:
                 out["network_mode"] = RESET
 
             main_masks = [dest for src, dest
-                          in self._compose_volumes(compose_dir, sname)
+                          in self._compose_volumes(compose_dir, sname,
+                                                   path=main_file)
                           if is_mask_source(src)]
             volumes = self._render_volumes(svc.get("folders") or {},
                                            main_masks)
@@ -1124,46 +1743,100 @@ class DockerBackend:
         doc[STATE_KEY] = meta
         return doc
 
-    def _validate_candidate(self, compose_dir, base, text):
-        """Let Compose check main file + new override BEFORE the override
-        on disk is replaced, so a rejected configuration never leaves the
-        project unable to start."""
+    # ── Checking and writing ───────────────────────────────────
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _candidate(compose_dir, text):
+        """Temporary file inside the project directory (so relative paths
+        and .env resolve exactly as for the real files)."""
         fd, tmp = tempfile.mkstemp(dir=str(compose_dir),
                                    prefix=".docker_shell_candidate_",
                                    suffix=".yml")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(text)
-            _, err, rc = self._run(
-                ["docker", "compose", "-f", str(base), "-f", tmp,
-                 "config", "-q"],
-                timeout=30, cwd=str(compose_dir))
+            yield tmp
         finally:
             try:
                 os.unlink(tmp)
             except OSError:
                 pass
-        if rc > 0:
+
+    def _check_files(self, compose_dir, files):
+        """Let Compose check a set of compose files as one configuration.
+        Only a check that ran AND passed lets a change through (a timeout
+        or a missing Compose is not a pass). Returns the resolved model."""
+        out, err, rc = self._run(
+            self._compose_cmd(compose_dir, "config", "--format", "json",
+                              files=files, all_profiles=True),
+            timeout=30, cwd=str(compose_dir))
+        if rc != 0:
             raise ValueError(
-                tr("Compose rejects this configuration:\n{}").format(err))
+                tr("Compose rejects this configuration:\n{}").format(
+                    err or rc))
+        try:
+            model = json.loads(out)
+        except ValueError:
+            model = None
+        return model if isinstance(model, dict) else None
 
-    def _save_state(self, compose_dir, state):
-        """Render the state and write the override file (or remove it when
-        nothing is managed any more)."""
+    def _keep_backup(self, compose_dir, path):
+        """Keep a copy of the main compose file from before Docker-Shell
+        first rewrites it."""
+        backup = self._backup_path(compose_dir)
+        if not backup.exists():
+            shutil.copy2(path, backup)
+            log.info("Backup created: %s", backup)
+
+    def _commit(self, compose_dir, state, main=None, verify=None):
+        """Write the override rendered from `state` and — if given — the
+        edited main compose document `main`.
+
+        Before any file is replaced, Compose checks exactly the files that
+        will be active afterwards, as one configuration. `verify(model)`
+        may inspect the resolved result and raise to stop the change."""
         base = self._require_compose_file(compose_dir)
-        ov_path = override_path_for(base)
-        doc = self._render_override(compose_dir, state)
-        if doc is None:
-            if ov_path.exists():
-                ov_path.unlink()
-                log.info("Override removed (nothing managed): %s", ov_path)
-            return
-        text = OVERRIDE_HEADER + dump_compose_yaml(doc)
-        self._validate_candidate(compose_dir, base, text)
-        _write_atomic(ov_path, text)
-        log.info("Override written: %s", ov_path)
+        ov_path = self._override_path(compose_dir)
+        user_override = self.override_backup_path(compose_dir)
+        with self._transaction(compose_dir), contextlib.ExitStack() as stack:
+            main_text = main_file = None
+            if main is not None:
+                main_text = dump_compose_yaml(main)
+                main_file = stack.enter_context(
+                    self._candidate(compose_dir, main_text))
+            doc = self._render_override(compose_dir, state, main_doc=main,
+                                        main_file=main_file)
+            files = [main_file or base]
+            ov_text = None
+            if doc is not None:
+                ov_text = OVERRIDE_HEADER + dump_compose_yaml(doc)
+                files.append(stack.enter_context(
+                    self._candidate(compose_dir, ov_text)))
+            elif user_override.exists():
+                files.append(user_override)   # comes back when ours goes
+            model = self._check_files(compose_dir, files)
+            if verify:
+                verify(model)
 
-    # ── Orphaned masks ─────────────────────────────────────────
+            if main_text is not None:
+                self._keep_backup(compose_dir, base)
+                _write_atomic(base, main_text)
+                log.info("Main compose file written: %s", base)
+            if ov_text is not None:
+                _write_atomic(ov_path, ov_text)
+                log.info("Override written: %s", ov_path)
+            else:
+                if ov_path.exists():
+                    ov_path.unlink()
+                    log.info("Override removed (nothing managed): %s", ov_path)
+                if user_override.exists():
+                    os.replace(str(user_override), str(ov_path))
+                    log.info("Original override restored: %s", ov_path)
+            self._volume_cache.clear()
+        return model
+
+    # ── Orphaned and writable masks ────────────────────────────
 
     def find_orphaned_masks(self, compose_dir, service_name):
         """Mask entries in the override whose host origin no longer exists.
@@ -1185,7 +1858,7 @@ class DockerBackend:
         known = [(info.get("host"), dest) for dest, info in folders.items()
                  if info.get("host")]
         known += list(state["mounts"].items())
-        known += list(self._main_mapping(compose_dir, service_name).items())
+        known += self._main_mapping(compose_dir, service_name)
         known += [(src, dest) for src, dest
                   in self._compose_volumes(compose_dir, service_name)
                   if not is_mask_source(src)]
@@ -1207,15 +1880,91 @@ class DockerBackend:
         orphans = self.find_orphaned_masks(compose_dir, service_name)
         if not orphans:
             return 0
-        state = self._load_state(compose_dir)
-        folders = (state["services"].get(service_name) or {}).get("folders") or {}
-        for dest, _ in orphans:
-            folders.pop(dest, None)   # folders hidden on their own
-        # sub-masks of 'main folder only' are regenerated from the folder
-        # as it is now, so the deleted ones simply disappear
-        self._save_state(compose_dir, state)
+        with self._transaction(compose_dir):
+            state = self._load_state(compose_dir)
+            folders = (state["services"].get(service_name) or {}).get("folders") or {}
+            for dest, _ in orphans:
+                folders.pop(dest, None)   # folders hidden on their own
+            # sub-masks of 'main folder only' are regenerated from the folder
+            # as it is now, so the deleted ones simply disappear
+            self._commit(compose_dir, state)
         log.info("Removed %d orphaned mask(s)", len(orphans))
         return len(orphans)
+
+    def find_writable_masks(self, compose_dir):
+        """{service: [container paths]} where the sacrificial folder is
+        mounted WRITABLE in the configuration that is active right now.
+
+        Docker-Shell <= 1.3 created masks that way. A container can write
+        into such a mask, and whatever it writes shows up in every hidden
+        folder of every container."""
+        if not find_compose_file(compose_dir):
+            return {}
+        out, _, rc = self._run(
+            self._compose_cmd(compose_dir, "config", "--format", "json",
+                              all_profiles=True),
+            timeout=30, cwd=str(compose_dir))
+        if rc != 0:
+            return {}
+        try:
+            services = json.loads(out).get("services") or {}
+        except (ValueError, AttributeError):
+            return {}
+        found = {}
+        for sname, sconf in services.items():
+            for vol in (sconf or {}).get("volumes") or []:
+                entry = self._model_entry(vol)
+                if entry and entry[0] == "bind" and is_mask_source(entry[1]) \
+                        and not entry[3]:
+                    found.setdefault(sname, []).append(entry[2])
+        return found
+
+    def harden_masks(self, compose_dir):
+        """Make every mask of the project read-only: entries in the main
+        compose file are rewritten, an override of an older version is
+        regenerated. Returns the number of main-file entries changed (the
+        caller applies afterwards)."""
+        count = 0
+        with self._transaction(compose_dir):
+            self._check_project(compose_dir)
+            state = self._load_state(compose_dir)
+            _, compose = self._main_for_edit(compose_dir)
+            edited = False
+            for sname, svc in self._main_services(compose_dir, compose).items():
+                volumes = []
+                changed = False
+                for raw, resolved in self._resolve_entries(
+                        compose_dir, compose, sname):
+                    if (resolved and resolved[0] == "bind"
+                            and is_mask_source(resolved[1])
+                            and not resolved[3]):
+                        raw = _volume_entry(TEMP_LEER, resolved[2], True)
+                        changed = True
+                        count += 1
+                    volumes.append(raw)
+                if changed:
+                    svc["volumes"] = volumes
+                    edited = True
+                # Those versions left no note which folder a permanent mask
+                # hides; only the backup knows. Write it down while it does.
+                noted = {dest for _, dest
+                         in self._noted_mapping(compose, sname)}
+                for host, dest in self._main_mapping(compose_dir, sname):
+                    if dest not in noted:
+                        hidden = self._child_dict(self._child_dict(
+                            self._child_dict(compose, STATE_KEY), "masked"),
+                            sname)
+                        previous = hidden.get(host)
+                        if previous is None:
+                            hidden[host] = _esc(dest)
+                        else:
+                            hidden[host] = (
+                                previous if isinstance(previous, list)
+                                else [previous]) + [_esc(dest)]
+                        noted.add(dest)
+                        edited = True
+            self._commit(compose_dir, state, main=compose if edited else None)
+        return count
 
     # ── Container scan ─────────────────────────────────────────
 
@@ -1229,27 +1978,35 @@ class DockerBackend:
         if rc != 0:
             log.error("docker ps failed: %s", err)
             return []
+        ids = out.split()
+        if not ids:
+            return []
+        out, _, _ = self._run(["docker", "inspect"] + ids)
+        try:
+            items = json.loads(out)
+        except ValueError:
+            items = []
+        if not isinstance(items, list):
+            items = []
+
+        # How each project is running (see _compose_cmd)
+        projects = {}
+        for data in items:
+            labels = (data.get("Config") or {}).get("Labels") or {}
+            compose_dir = labels.get(_LABEL + "project.working_dir")
+            if compose_dir:
+                self._note_container(
+                    projects.setdefault(compose_dir, self._empty_info()), data)
+        self._projects.update(projects)
 
         target = Path(target_folder).resolve() if target_folder else None
         containers = []
-        for cid in out.splitlines():
-            cid = cid.strip()
-            if not cid:
-                continue
-
-            out, _, rc = self._run(["docker", "inspect", cid])
-            if rc != 0:
-                continue
-
-            try:
-                data = json.loads(out)[0]
-            except (ValueError, IndexError, TypeError):
-                continue
-
+        for data in items:
+            cid = str(data.get("Id") or "")[:12]
             name = (data.get("Name") or "").lstrip("/")
             labels = (data.get("Config") or {}).get("Labels") or {}
-            compose_dir = labels.get("com.docker.compose.project.working_dir")
-            service_name = labels.get("com.docker.compose.service", name)
+            compose_dir = labels.get(_LABEL + "project.working_dir")
+            service_name = labels.get(_LABEL + "service", name)
 
             if not compose_dir:
                 containers.append({
@@ -1266,10 +2023,10 @@ class DockerBackend:
                 # (live mounts alone are not enough: while masked, the
                 # mount source is the sacrificial folder). Unknown folders
                 # can be added on apply (new_mount=True).
-                is_known = target is not None and (
-                    self._live_dest(data.get("Mounts"), target) is not None
+                is_known = target is not None and bool(
+                    self._live_dests(data.get("Mounts"), target)
                     or self.resolve_dest_any(compose_dir, service_name,
-                                             target, quick=True) is not None)
+                                             target, quick=True))
                 containers.append({
                     "id": cid,
                     "name": name,
@@ -1283,71 +2040,13 @@ class DockerBackend:
 
     # ── Status ─────────────────────────────────────────────────
 
-    def get_status(self, container_id, target_folder, compose_dir=None,
-                   service_name=None):
-        """Current state of the folder inside the container.
-
-        Returns dict (None if the container cannot be inspected):
-            is_isolated       network_mode is "none"
-            memory_bytes/_gb  RAM limit (0 = none; _gb rounded, min. 1)
-            mounts            live mount entries that concern the folder
-            mount_mode        "rw" | "ro" | "masked" | "main_only" | None
-                              (None = not mounted)
-            inherited         no own mount, covered by a parent mount
-            has_parent_mount  a mount above the folder exists
-            hidden_subfolders number of masked folders below it
-            dest              container path of the folder
-            live_dest         set if `dest` is only known from the running
-                              container (not from compose file or state)
-        """
-        out, _, rc = self._run(["docker", "inspect", container_id])
-        if rc != 0:
-            return None
-        try:
-            data = json.loads(out)[0]
-        except (ValueError, IndexError, TypeError):
-            return None
-
-        hc = data.get("HostConfig") or {}
-        mounts = data.get("Mounts") or []
-
-        is_isolated = hc.get("NetworkMode", "default") == "none"
-        mem_bytes = hc.get("Memory") or 0
-        memory_gb = max(1, round(mem_bytes / GIB)) if mem_bytes > 0 else 0
-
-        # Stable container path: main compose file, then Docker-Shell's own
-        # state. The live mount source is useless as a key while the folder
-        # is masked (it is the sacrificial folder then) and only serves as
-        # a last resort.
-        real_target = Path(str(target_folder)).resolve()
-        target_dest = live_dest = state_mode = None
-        explicit_masks = set()
-        if compose_dir and service_name:
-            state = self._read_state(compose_dir)
-            target_dest = (
-                self.resolve_container_dest(compose_dir, service_name,
-                                            real_target)
-                or self._state_dest(state, service_name, real_target))
-            if not target_dest:
-                live_dest = self._live_dest(mounts, real_target)
-                # Genuinely new folder: the dest it WOULD get on apply
-                target_dest = live_dest or default_new_dest(target_folder)
-            target_dest = _norm_dest(target_dest)
-            folders = (state["services"].get(service_name) or {}).get("folders") or {}
-            if target_dest in folders:
-                state_mode = folders[target_dest]["mode"]
-            explicit_masks = {d for d, info in folders.items()
-                              if info["mode"] == "masked"}
-            explicit_masks |= set(
-                self._main_mapping(compose_dir, service_name).values())
-        else:
-            target_dest = self._live_dest(mounts, real_target)
-
+    @staticmethod
+    def _dest_view(mounts, target_dest, state_mode, explicit_masks):
+        """What the running container shows at ONE container path of the
+        folder: mode, inheritance, the mount entries behind it."""
         base = parent = None
         sub_masks = []
         for m in mounts:
-            if not target_dest:
-                break
             source = m.get("Source") or ""
             dest = _norm_dest(m.get("Destination"))
             read_only = (m.get("RW") is False
@@ -1393,18 +2092,109 @@ class DockerBackend:
         else:
             mode = None
             mount_entries = []
+        return {
+            "dest": target_dest,
+            "mount_mode": mode,
+            "mounts": mount_entries,
+            "inherited": inherited,
+            "has_parent_mount": parent is not None,
+            "hidden_subfolders": len(sub_masks) if mode in ("rw", "ro") else 0,
+        }
+
+    def get_status(self, container_id, target_folder, compose_dir=None,
+                   service_name=None):
+        """Current state of the folder inside the container.
+
+        Returns dict (None if the container cannot be inspected):
+            is_isolated       network_mode is "none"
+            memory_bytes/_gb  RAM limit (0 = none; _gb rounded, min. 1)
+            mounts            live mount entries that concern the folder
+            mount_mode        "rw" | "ro" | "masked" | "main_only" | None
+                              (None = not mounted)
+            inherited         no own mount, covered by a parent mount
+            has_parent_mount  a mount above the folder exists
+            hidden_subfolders number of masked folders below it
+            dest              container path of the folder
+            dests             all its container paths (a folder can be
+                              mounted more than once)
+            mount_points      how many of them exist in the container
+            live_dest(s)      set if the paths are only known from the
+                              running container (not from compose file
+                              or state)
+
+        With several mount points the most permissive one is reported: the
+        question is what the container CAN do with the folder.
+        """
+        out, _, rc = self._run(["docker", "inspect", container_id])
+        if rc != 0:
+            return None
+        try:
+            data = json.loads(out)[0]
+        except (ValueError, IndexError, TypeError):
+            return None
+
+        hc = data.get("HostConfig") or {}
+        mounts = data.get("Mounts") or []
+
+        is_isolated = hc.get("NetworkMode", "default") == "none"
+        mem_bytes = hc.get("Memory") or 0
+        memory_gb = max(1, round(mem_bytes / GIB)) if mem_bytes > 0 else 0
+
+        # Stable container paths: main compose file, then Docker-Shell's
+        # own state. The live mount source is useless as a key while the
+        # folder is masked (it is the sacrificial folder then) and only
+        # serves as a last resort.
+        real_target = Path(str(target_folder)).resolve()
+        live_dests = []
+        folders = {}
+        explicit_masks = set()
+        if compose_dir and service_name:
+            state = self._read_state(compose_dir)
+            dests = (self.resolve_container_dests(compose_dir, service_name,
+                                                  real_target)
+                     or self._state_dests(state, service_name, real_target))
+            if not dests:
+                live_dests = self._live_dests(mounts, real_target)
+                # Genuinely new folder: the dest it WOULD get on apply
+                dests = live_dests or [default_new_dest(target_folder)]
+            folders = (state["services"].get(service_name) or {}).get("folders") or {}
+            explicit_masks = {d for d, info in folders.items()
+                              if info["mode"] == "masked"}
+            explicit_masks |= {dest for _, dest in self._main_mapping(
+                compose_dir, service_name)}
+        else:
+            dests = self._live_dests(mounts, real_target)
+
+        dests = [_norm_dest(d) for d in dests]
+        views = [self._dest_view(mounts, dest,
+                                 (folders.get(dest) or {}).get("mode"),
+                                 explicit_masks)
+                 for dest in dests]
+        mounted = [v for v in views if v["mount_mode"] is not None]
+        if mounted:
+            view = max(mounted, key=lambda v: _MODE_RANK[v["mount_mode"]])
+        elif views:
+            view = views[0]
+        else:
+            view = self._dest_view([], None, None, explicit_masks)
 
         return {
             "is_isolated": is_isolated,
             "memory_gb": memory_gb,
             "memory_bytes": mem_bytes,
-            "mounts": mount_entries,
-            "mount_mode": mode,
-            "inherited": inherited,
-            "has_parent_mount": parent is not None,
-            "hidden_subfolders": len(sub_masks) if mode in ("rw", "ro") else 0,
-            "dest": target_dest,
-            "live_dest": live_dest,
+            "mounts": view["mounts"],
+            "mount_mode": view["mount_mode"],
+            "inherited": view["inherited"],
+            # through ANY of its paths: such a folder has no share of its
+            # own that could be removed completely
+            "has_parent_mount": any(v["has_parent_mount"]
+                                    for v in mounted or [view]),
+            "hidden_subfolders": view["hidden_subfolders"],
+            "dest": dests[0] if dests else None,
+            "dests": dests,
+            "mount_points": len(mounted),
+            "live_dest": live_dests[0] if live_dests else None,
+            "live_dests": live_dests,
         }
 
     # ── Changing the configuration ─────────────────────────────
@@ -1419,26 +2209,68 @@ class DockerBackend:
         gb = config.get("ram_limit_gb") or 0
         return f"{int(gb)}G" if gb > 0 else "off"
 
-    def _target_dest(self, compose_dir, service_name, state, target, config):
-        """Container path for the target folder of an action."""
-        dest = _norm_dest(
-            self.resolve_container_dest(compose_dir, service_name, target)
-            or self._state_dest(state, service_name, target)
-            or config.get("new_dest")
-            or default_new_dest(target))
-        # A volume entry reads "host:container[:mode]". A colon inside one
-        # of the paths would be taken for a separator and a relative
-        # container path for something else — Compose accepts both without
-        # complaint, so refuse here instead of mounting the wrong thing.
-        for path in (str(target), dest):
-            if ":" in path or not path.startswith("/"):
+    def _target_dests(self, compose_dir, service_name, state, target, config):
+        """Container paths an action on the target folder has to cover —
+        every path under which the container can reach it."""
+        dests = (self.resolve_container_dests(compose_dir, service_name, target)
+                 or self._state_dests(state, service_name, target)
+                 or list(config.get("live_dests") or [])
+                 or [config.get("new_dest") or default_new_dest(target)])
+        result = []
+        for dest in dests:
+            dest = _norm_dest(dest)
+            if not dest.startswith("/"):
                 raise ValueError(tr(
-                    "This path cannot be used for a mount (it must be "
-                    "absolute and must not contain ':'):\n{}").format(path))
-        return dest
+                    "This container path is not absolute:\n{}").format(dest))
+            if dest not in result:
+                result.append(dest)
+        return result
+
+    def _set_folder_state(self, compose_dir, state, service_name, target,
+                          mode, config):
+        """Record the target folder's new settings in the state. Returns
+        its container paths."""
+        dests = self._target_dests(compose_dir, service_name, state, target,
+                                   config)
+        in_main = bool(self.resolve_container_dests(compose_dir, service_name,
+                                                    target))
+        svc = state["services"].setdefault(service_name, {"folders": {}})
+        svc["managed"] = True
+        folders = svc.setdefault("folders", {})
+        unmask = bool(config.get("reset_subtree"))
+        main_masks = ([dest for src, dest
+                       in self._compose_volumes(compose_dir, service_name)
+                       if is_mask_source(src)] if unmask else [])
+        for dest in dests:
+            for sub in [d for d in folders if _is_under(d, dest)]:
+                # "Unmask" forgets the individual settings of subfolders;
+                # folders it showed again earlier do not survive a parent
+                # that hides its subfolders
+                if unmask or (folders[sub]["mode"] == LIFT
+                              and mode in ("masked", "main_only")):
+                    del folders[sub]
+            folders[dest] = {"host": str(target), "mode": mode}
+            for mask in main_masks:
+                # ... and it also shows the folders below that the MAIN
+                # compose file hides (until the next reset)
+                if _is_under(mask, dest):
+                    rel = mask[len(dest.rstrip("/")) + 1:]
+                    folders[mask] = {"host": str(target / rel), "mode": LIFT}
+        if not in_main:
+            # Not in the main compose file -> remember the container path so
+            # the folder stays resolvable even while it is masked
+            state["mounts"][str(target)] = dests[0]
+        svc["ram"] = self._ram_value(config)
+
+        if "enable_network" in config:
+            self._set_network_state(
+                compose_dir, state, bool(config["enable_network"]),
+                service_name,
+                undo_legacy=bool(config.get("undo_legacy_network")))
+        return dests
 
     def _set_network_state(self, compose_dir, state, enable_network,
-                           service_name):
+                           service_name, undo_legacy=False):
         """Record network isolation in the state. With network_scope=service
         in the config only service_name is touched, otherwise every service
         of the project."""
@@ -1453,32 +2285,39 @@ class DockerBackend:
                 state["services"].setdefault(name, {"folders": {}})["network"] = "none"
             return
 
-        # Docker-Shell <= 1.3 wrote the isolation into the main compose file
-        self._undo_legacy_network(compose_dir, names)
+        if undo_legacy:
+            # Isolation that Docker-Shell <= 1.3 wrote into the main
+            # compose file — only on the user's explicit confirmation
+            self._undo_legacy_network(compose_dir, names)
         for name in names:
             if name in state["services"]:
                 state["services"][name].pop("network", None)
-        # The selected service is isolated by the project itself: lifting
-        # that is an explicit wish for this one service only — other
-        # services keep whatever their compose file says.
+        # The selected service is isolated by the main compose file:
+        # lifting that is an explicit wish for this one service only —
+        # other services keep whatever their compose file says.
         if service_name and self._main_services(compose_dir).get(
                 service_name, {}).get("network_mode") == "none":
             state["services"].setdefault(
                 service_name, {"folders": {}})["network"] = "default"
 
-    def set_network(self, compose_dir, enable_network, service_name=None):
+    def set_network(self, compose_dir, enable_network, service_name=None,
+                    undo_legacy_network=False):
         """Network isolation on/off.
 
         enable_network=False -> network_mode: "none" via the override
         enable_network=True  -> isolation lifted again
         The main compose file is not edited: the project's own network
         settings (network_mode, networks) come back unchanged when the
-        isolation is lifted.
+        isolation is lifted. (undo_legacy_network: see
+        legacy_network_services.)
         """
-        self._require_compose_file(compose_dir)
-        state = self._load_state(compose_dir)
-        self._set_network_state(compose_dir, state, enable_network, service_name)
-        self._save_state(compose_dir, state)
+        with self._transaction(compose_dir):
+            self._check_project(compose_dir)
+            state = self._load_state(compose_dir)
+            self._set_network_state(compose_dir, state, enable_network,
+                                    service_name,
+                                    undo_legacy=undo_legacy_network)
+            self._commit(compose_dir, state)
 
     def write_override(self, compose_dir, service_name, config):
         """Apply a folder configuration and regenerate the override file.
@@ -1489,55 +2328,73 @@ class DockerBackend:
             ram_limit_gb     (int)  — 0 = no limit
             ram_limit_bytes  (int)  — optional exact limit (wins over _gb)
             enable_network   (bool) — optional: also switch the isolation
+            undo_legacy_network (bool) — optional, with enable_network:
+                                      see legacy_network_services
             new_dest         (str)  — optional container path for a folder
                                       that is not mounted yet
+            live_dests       (list) — optional container paths of a folder
+                                      that is mounted, but only the running
+                                      container knows where
             reset_subtree    (bool) — optional: forget the individual
                                       settings of all subfolders ("Unmask")
 
-        Only the target folder is changed; all other folders and services
-        Docker-Shell manages in this project keep their settings.
+        Only the target folder is changed — at every container path it is
+        mounted at; all other folders and services Docker-Shell manages in
+        this project keep their settings.
         """
-        self._require_compose_file(compose_dir)
-        target = Path(str(config["target_folder"])).resolve()
-        mode = config.get("mount_mode", "rw")
-        if mode not in MOUNT_MODE_IDS:
-            mode = "rw"
-
-        state = self._load_state(compose_dir)
-        main_dest = self.resolve_container_dest(compose_dir, service_name, target)
-        target_dest = self._target_dest(compose_dir, service_name, state,
-                                        target, config)
-
-        svc = state["services"].setdefault(service_name, {"folders": {}})
-        svc["managed"] = True
-        folders = svc.setdefault("folders", {})
-        if config.get("reset_subtree"):
-            for dest in [d for d in folders if _is_under(d, target_dest)]:
-                del folders[dest]
-        folders[target_dest] = {"host": str(target), "mode": mode}
-        if not main_dest:
-            # Not in the main compose file -> remember the container path so
-            # the folder stays resolvable even while it is masked
-            state["mounts"][str(target)] = target_dest
-        svc["ram"] = self._ram_value(config)
-
-        if "enable_network" in config:
-            self._set_network_state(compose_dir, state,
-                                    bool(config["enable_network"]), service_name)
-        self._save_state(compose_dir, state)
+        with self._transaction(compose_dir):
+            self._check_project(compose_dir)
+            target = Path(str(config["target_folder"])).resolve()
+            mode = config.get("mount_mode", "rw")
+            if mode not in MOUNT_MODE_IDS:
+                mode = "rw"
+            state = self._load_state(compose_dir)
+            self._set_folder_state(compose_dir, state, service_name, target,
+                                   mode, config)
+            self._commit(compose_dir, state)
 
     # ── Apply ──────────────────────────────────────────────────
 
+    def _services_to_start(self, compose_dir, info):
+        """Services to name on `docker compose up`. [] = none, the plain
+        call covers the project. A running service that belongs to a
+        profile is NOT part of a plain `up`: Compose would leave it alone
+        and the change would silently not arrive. Naming it activates its
+        profile."""
+        raw = self._main_raw(compose_dir)
+        profiled = any(conf.get("profiles") for conf
+                       in self._main_services(compose_dir, raw).values())
+        if not info["running"] or not (profiled or "include" in raw):
+            return []
+        out, _, rc = self._run(
+            self._compose_cmd(compose_dir, "config", "--services"),
+            timeout=30, cwd=str(compose_dir))
+        if rc != 0:
+            return []
+        enabled = out.split()
+        out, _, rc = self._run(
+            self._compose_cmd(compose_dir, "config", "--services",
+                              all_profiles=True),
+            timeout=30, cwd=str(compose_dir))
+        known = out.split() if rc == 0 else []
+        extra = [s for s in info["running"]
+                 if s not in enabled and s in known]
+        return enabled + extra if extra else []
+
     def apply_compose(self, compose_dir):
-        """Run docker compose up -d in the project directory.
+        """Run docker compose up -d for the project — under the name, env
+        file and profiles it is running with.
 
         Returns (success: bool, error_message: str | None)
         """
+        info = self._project_info(compose_dir, refresh=True)
+        services = self._services_to_start(compose_dir, info)
         _, err, rc = self._run(
-            ["docker", "compose", "up", "-d"],
+            self._compose_cmd(compose_dir, "up", "-d", *services),
             timeout=120,
             cwd=str(compose_dir),
         )
+        self._projects.pop(str(compose_dir), None)   # labels changed
         if rc == 0:
             return True, None
         return False, tr("docker compose up failed (rc={}):\n{}").format(rc, err)
@@ -1545,43 +2402,23 @@ class DockerBackend:
     # ── Persist / remove share (main compose) ──────────────────
 
     def _target_entries(self, target_folder, target_dest, mount_mode):
-        """Volume strings for the target folder in the given mount mode
+        """Volume entries for the target folder in the given mount mode
         (base entry + sub-masks for 'main folder only')."""
         if mount_mode == "masked":
-            return [f"{TEMP_LEER}:{target_dest}:ro"]
+            return [_volume_entry(TEMP_LEER, target_dest, True)]
         if mount_mode not in ("ro", "main_only"):
-            return [f"{target_folder}:{target_dest}"]
-        entries = [f"{target_folder}:{target_dest}:ro"]
+            return [_volume_entry(target_folder, target_dest)]
+        entries = [_volume_entry(target_folder, target_dest, True)]
         if mount_mode == "main_only":
             for name in self._subfolders(target_folder):
-                entries.append(
-                    f"{TEMP_LEER}:{target_dest.rstrip('/')}/{name}:ro")
+                entries.append(_volume_entry(
+                    TEMP_LEER, f"{target_dest.rstrip('/')}/{name}", True))
         return entries
 
-    def _is_target_related(self, vol, target_dest, keep=()):
-        """Does this volume entry belong to the target folder: its base
-        mount or one of its sub-masks? Masks listed in `keep` (folders that
-        were hidden on their own) are not touched."""
-        src, dest = self._vol_src_dest(vol)
-        dest = _norm_dest(dest)
-        if dest == target_dest:
-            return True
-        return (is_mask_source(os.path.expanduser(src))
-                and _is_under(dest, target_dest) and dest not in keep)
-
-    def _load_main_compose(self, compose_dir):
-        """(path, parsed dict) of the main compose file for editing. Keeps a
-        copy of the file from before Docker-Shell first rewrote it."""
+    def _main_for_edit(self, compose_dir):
+        """(path, parsed document) of the main compose file for editing."""
         path = self._require_compose_file(compose_dir)
-        backup = self._backup_path(compose_dir)
-        if not backup.exists():
-            shutil.copy2(path, backup)
-            log.info("Backup created: %s", backup)
         return path, load_compose_yaml(path)
-
-    def _write_main_compose(self, path, compose):
-        _write_atomic(path, dump_compose_yaml(compose))
-        self._volume_cache.pop(str(path), None)
 
     @staticmethod
     def _child_dict(parent, key):
@@ -1591,170 +2428,245 @@ class DockerBackend:
         return parent[key]
 
     def persist_to_main(self, compose_dir, service_name, config):
-        """Write the target folder's mount config (and RAM limit) into the
-        MAIN compose file, so it survives override deletion and a reset.
+        """"Make permanent": write the target folder's mount config (and
+        the RAM limit) into the MAIN compose file, so it survives override
+        deletion and a reset — and record the same in the state.
 
         A permanently hidden folder is replaced by the sacrificial folder
         in the volumes list; its real path is remembered under
-        ``x-docker-shell`` so the folder can be shown again later."""
-        target = Path(str(config["target_folder"])).resolve()
-        mount_mode = config.get("mount_mode", "rw")
-        target_dest = self._target_dest(
-            compose_dir, service_name, self._read_state(compose_dir),
-            target, config)
+        ``x-docker-shell`` so the folder can be shown again later.
 
-        path, compose = self._load_main_compose(compose_dir)
-        services = compose.get("services")
-        svc = services.get(service_name) if isinstance(services, dict) else None
-        if not isinstance(svc, dict):
-            raise ValueError(
-                tr("Service '{}' not found in the compose file.").format(service_name))
+        Main file and override are checked together before either is
+        replaced."""
+        with self._transaction(compose_dir):
+            self._check_project(compose_dir)
+            target = Path(str(config["target_folder"])).resolve()
+            mode = config.get("mount_mode", "rw")
+            if mode not in MOUNT_MODE_IDS:
+                mode = "rw"
+            state = self._load_state(compose_dir)
+            dests = self._set_folder_state(compose_dir, state, service_name,
+                                           target, mode, config)
 
-        meta = self._child_dict(compose, STATE_KEY)
-        hidden = self._child_dict(self._child_dict(meta, "masked"), service_name)
-        hidden.pop(str(target), None)
-        keep = {_norm_dest(d) for d in hidden.values()}
+            _, compose = self._main_for_edit(compose_dir)
+            services = compose.get("services")
+            svc = services.get(service_name) if isinstance(services, dict) else None
+            if not isinstance(svc, dict):
+                raise ValueError(
+                    tr("Service '{}' not found in the compose file.").format(service_name))
+            # The generated masks below the folder are rewritten with it, so
+            # nothing is left there for an earlier "Unmask" to show again
+            folders = state["services"][service_name]["folders"]
+            for sub in [d for d, info in folders.items()
+                        if info["mode"] == LIFT
+                        and any(_is_under(d, dest) for dest in dests)]:
+                del folders[sub]
 
-        kept = [v for v in (svc.get("volumes") or [])
-                if not self._is_target_related(v, target_dest, keep)]
-        svc["volumes"] = kept + self._target_entries(
-            str(target), target_dest, mount_mode)
-        if mount_mode == "masked":
-            hidden[str(target)] = target_dest
-        if not hidden:
-            del meta["masked"][service_name]
-        if not meta["masked"]:
-            del meta["masked"]
-        if not meta:
-            del compose[STATE_KEY]
+            meta = self._child_dict(compose, STATE_KEY)
+            hidden = self._child_dict(self._child_dict(meta, "masked"), service_name)
+            hidden.pop(str(target), None)
+            keep = set()    # folders that were hidden on their own
+            for value in hidden.values():
+                for dest in value if isinstance(value, list) else [value]:
+                    keep.add(_norm_dest(_unesc(dest)))
 
-        ram = self._ram_value(config)
-        limits = ((svc.get("deploy") or {}).get("resources") or {}).get("limits")
-        if ram == "off":
-            svc.pop("mem_limit", None)
-            if isinstance(limits, dict):
-                limits.pop("memory", None)
-        elif "mem_limit" in svc:
-            svc["mem_limit"] = ram
-            if isinstance(limits, dict) and "memory" in limits:
-                limits["memory"] = ram
-        else:
-            deploy = self._child_dict(svc, "deploy")
-            resources = self._child_dict(deploy, "resources")
-            self._child_dict(resources, "limits")["memory"] = ram
+            def belongs_to_target(raw, resolved):
+                """The folder's mount at one of its container paths, or a
+                generated mask below one."""
+                if resolved is None:
+                    return _norm_dest(self._vol_src_dest(raw)[1]) in dests
+                kind, src, dest, _ = resolved
+                if dest in dests:
+                    return True
+                return (kind == "bind" and is_mask_source(src)
+                        and dest not in keep
+                        and any(_is_under(dest, d) for d in dests))
 
-        self._write_main_compose(path, compose)
-        log.info("Persisted to main compose: %s (%s -> %s)",
-                 path, target, mount_mode)
-
-    def parent_mount_of(self, compose_dir, service_name, target_folder):
-        """Container path of a configured mount above the target folder
-        (main compose file or Docker-Shell state), or None."""
-        target = Path(str(target_folder)).resolve()
-        state = self._read_state(compose_dir)
-        target_dest = self._target_dest(compose_dir, service_name, state,
-                                        target, {})
-        dests = [dest for _, dest in
-                 self._compose_volumes(compose_dir, service_name)]
-        dests += list((state["services"].get(service_name) or {})
-                      .get("folders") or {})
-        parents = [d for d in dests if _is_under(target_dest, d)]
-        return max(parents, key=len) if parents else None
-
-    def remove_share(self, compose_dir, service_name, target_folder):
-        """Remove the target folder's mount (and everything Docker-Shell set
-        up below it) from BOTH the main compose file and the override, then
-        apply.
-
-        A folder that is only reachable through the mount of a parent
-        folder has no share of its own — removing "it" would not take any
-        access away, so that is refused (ValueError).
-
-        Returns (success: bool, error_message: str | None)
-        """
-        target = Path(str(target_folder)).resolve()
-        state = self._load_state(compose_dir)
-        target_dest = self._target_dest(compose_dir, service_name, state,
-                                        target, {})
-        parent = self.parent_mount_of(compose_dir, service_name, target)
-        if parent:
-            raise ValueError(tr(
-                "This folder is part of the mount of its parent folder "
-                "({}), so it has no share of its own to remove.\n\nUse "
-                "\"Hidden (masked)\" to hide it, or remove the share of the "
-                "parent folder.").format(parent))
-
-        def concerns_target(dest):
-            return dest == target_dest or _is_under(dest, target_dest)
-
-        def is_share_of_target(vol):
-            """The folder's own mount, masks below it, and mounts of its
-            subfolders."""
-            if self._is_target_related(vol, target_dest):
-                return True
-            src, dest = self._vol_src_dest(vol)
-            if not src or not _is_under(_norm_dest(dest), target_dest):
-                return False
-            try:
-                src_path = Path(os.path.expanduser(src)).resolve()
-            except OSError:
-                return False
-            return src_path == target or target in src_path.parents
-
-        # Main compose
-        path, compose = self._load_main_compose(compose_dir)
-        services = compose.get("services")
-        svc = services.get(service_name) if isinstance(services, dict) else None
-        changed = False
-        if isinstance(svc, dict) and svc.get("volumes"):
-            kept = [v for v in svc["volumes"] if not is_share_of_target(v)]
-            if len(kept) != len(svc["volumes"]):
-                svc["volumes"] = kept
-                changed = True
-        meta = compose.get(STATE_KEY)
-        masked = meta.get("masked") if isinstance(meta, dict) else None
-        hidden = masked.get(service_name) if isinstance(masked, dict) else None
-        if isinstance(hidden, dict):
-            for host in [h for h, d in hidden.items()
-                         if concerns_target(_norm_dest(d))]:
-                del hidden[host]
-                changed = True
+            volumes = [raw for raw, resolved
+                       in self._resolve_entries(compose_dir, compose, service_name)
+                       if not belongs_to_target(raw, resolved)]
+            for dest in dests:
+                volumes += self._target_entries(str(target), dest, mode)
+            svc["volumes"] = volumes
+            if mode == "masked":
+                hidden[str(target)] = (_esc(dests[0]) if len(dests) == 1
+                                       else [_esc(d) for d in dests])
             if not hidden:
-                del masked[service_name]
-            if not masked:
+                del meta["masked"][service_name]
+            if not meta["masked"]:
                 del meta["masked"]
             if not meta:
                 del compose[STATE_KEY]
-        if changed:
-            self._write_main_compose(path, compose)
-            log.info("Share removed from main compose: %s", target_dest)
 
-        # Docker-Shell state (override)
-        svc_state = state["services"].get(service_name)
-        if svc_state:
-            for dest in [d for d in svc_state.get("folders") or {}
-                         if concerns_target(d)]:
-                del svc_state["folders"][dest]
-        for host in [h for h, d in state["mounts"].items()
-                     if concerns_target(d)
-                     and (Path(h) == target or target in Path(h).parents)]:
-            del state["mounts"][host]
-        self._save_state(compose_dir, state)
+            ram = self._ram_value(config)
+            limits = ((svc.get("deploy") or {}).get("resources") or {}).get("limits")
+            if ram == "off":
+                svc.pop("mem_limit", None)
+                if isinstance(limits, dict):
+                    limits.pop("memory", None)
+            elif "mem_limit" in svc:
+                svc["mem_limit"] = ram
+                if isinstance(limits, dict) and "memory" in limits:
+                    limits["memory"] = ram
+            else:
+                deploy = self._child_dict(svc, "deploy")
+                resources = self._child_dict(deploy, "resources")
+                self._child_dict(resources, "limits")["memory"] = ram
 
-        return self.apply_compose(compose_dir)
+            self._commit(compose_dir, state, main=compose)
+            log.info("Persisted to main compose: %s -> %s", target, mode)
 
-    # ── Reset ──────────────────────────────────────────────────
+    def parent_mount_of(self, compose_dir, service_name, target_folder,
+                        state=None):
+        """Container path of a configured mount of a folder ABOVE the
+        target folder (main compose file or Docker-Shell state), or None."""
+        target = Path(str(target_folder)).resolve()
+        if state is None:
+            state = self._read_state(compose_dir)
+        pairs = [(src, dest)
+                 for src, dest in self._compose_volumes(compose_dir, service_name)
+                 if not is_mask_source(src)]
+        pairs += self._main_mapping(compose_dir, service_name)
+        folders = (state["services"].get(service_name) or {}).get("folders") or {}
+        pairs += [(info["host"], dest) for dest, info in folders.items()
+                  if info.get("host") and info["mode"] != LIFT]
+        pairs += list(state["mounts"].items())
+        parents = [(Path(str(src)), _norm_dest(dest)) for src, dest in pairs
+                   if src and Path(str(src)) in target.parents]
+        if not parents:
+            return None
+        return max(parents, key=lambda p: len(p[0].parts))[1]
+
+    def _verify_removed(self, model, service_name, target):
+        """Stop "Remove share" if the resulting configuration still mounts
+        the folder (or a part of it) into the container."""
+        if not model:
+            return
+        svc = (model.get("services") or {}).get(service_name) or {}
+        left = []
+        for vol in svc.get("volumes") or []:
+            entry = self._model_entry(vol)
+            if not entry or entry[0] != "bind" or is_mask_source(entry[1]):
+                continue
+            src = Path(entry[1])
+            if src == target or target in src.parents:
+                left.append(f"{entry[1]} -> {entry[2]}")
+        if left:
+            raise ValueError(tr(
+                "The share cannot be removed completely — the container "
+                "would still reach the folder through:\n{}\n\nNothing was "
+                "changed. The entry is probably defined in a place "
+                "Docker-Shell cannot edit (extends, include).").format(
+                    "\n".join(left)))
+
+    def remove_share(self, compose_dir, service_name, target_folder,
+                     apply=True):
+        """Remove the target folder's mounts (and everything Docker-Shell
+        set up below them) from BOTH the main compose file and the
+        override, then apply (apply=False: the caller applies).
+
+        A folder that is only reachable through the mount of a parent
+        folder has no share of its own — removing "it" would not take any
+        access away, so that is refused (ValueError). The same error is
+        raised if the configuration Compose resolves afterwards would
+        still mount the folder.
+
+        Returns (success: bool, error_message: str | None)
+        """
+        if apply:
+            return self.run_and_apply(
+                compose_dir,
+                lambda: self.remove_share(compose_dir, service_name,
+                                          target_folder, apply=False))
+
+        with self._transaction(compose_dir):
+            self._check_project(compose_dir)
+            target = Path(str(target_folder)).resolve()
+            state = self._load_state(compose_dir)
+            parent = self.parent_mount_of(compose_dir, service_name, target,
+                                          state)
+            if parent:
+                raise ValueError(tr(
+                    "This folder is part of the mount of its parent folder "
+                    "({}), so it has no share of its own to remove.\n\nUse "
+                    "\"Hidden (masked)\" to hide it, or remove the share of the "
+                    "parent folder.").format(parent))
+            dests = self._target_dests(compose_dir, service_name, state,
+                                       target, {})
+
+            def concerns_target(dest):
+                return any(dest == d or _is_under(dest, d) for d in dests)
+
+            def is_part_of_target(host):
+                host = Path(str(host))
+                return host == target or target in host.parents
+
+            def is_share_of_target(raw, resolved):
+                """The folder's own mounts, mounts of its subfolders, and
+                masks at or below its container paths."""
+                if resolved is None:
+                    return _norm_dest(self._vol_src_dest(raw)[1]) in dests
+                kind, src, dest, _ = resolved
+                if kind != "bind":
+                    return False
+                if is_mask_source(src):
+                    return concerns_target(dest)
+                return is_part_of_target(src)
+
+            # Main compose
+            _, compose = self._main_for_edit(compose_dir)
+            services = compose.get("services")
+            svc = services.get(service_name) if isinstance(services, dict) else None
+            changed = False
+            if isinstance(svc, dict) and svc.get("volumes"):
+                kept = [raw for raw, resolved
+                        in self._resolve_entries(compose_dir, compose, service_name)
+                        if not is_share_of_target(raw, resolved)]
+                if len(kept) != len(svc["volumes"]):
+                    svc["volumes"] = kept
+                    changed = True
+            meta = compose.get(STATE_KEY)
+            masked = meta.get("masked") if isinstance(meta, dict) else None
+            hidden = masked.get(service_name) if isinstance(masked, dict) else None
+            if isinstance(hidden, dict):
+                for host in [h for h in hidden if is_part_of_target(h)]:
+                    del hidden[host]
+                    changed = True
+                if not hidden:
+                    del masked[service_name]
+                if not masked:
+                    del meta["masked"]
+                if not meta:
+                    del compose[STATE_KEY]
+
+            # Docker-Shell state (override)
+            svc_state = state["services"].get(service_name)
+            if svc_state:
+                for dest in [d for d in svc_state.get("folders") or {}
+                             if concerns_target(d)]:
+                    del svc_state["folders"][dest]
+            for host in [h for h in state["mounts"] if is_part_of_target(h)]:
+                del state["mounts"][host]
+
+            self._commit(
+                compose_dir, state, main=compose if changed else None,
+                verify=lambda model: self._verify_removed(
+                    model, service_name, target))
+            log.info("Share removed: %s", target)
+        return True, None
+
+    # ── Network isolation written by Docker-Shell <= 1.3 ───────
 
     @staticmethod
     def _strip_legacy_network(main, original, scope=None):
         """Take `network_mode: none` out of `main` wherever `original` (the
-        backup) did not have it. Returns True if something changed."""
+        backup) did not have it. Returns the names of the changed services."""
         main_services = main.get("services") if isinstance(main, dict) else None
         orig_services = (original.get("services")
                          if isinstance(original, dict) else None)
         if not isinstance(main_services, dict) or not isinstance(orig_services, dict):
-            return False
-        changed = False
+            return []
+        changed = []
         for name, conf in main_services.items():
             orig = orig_services.get(name)
             if scope is not None and name not in scope:
@@ -1767,21 +2679,39 @@ class DockerBackend:
                     conf["network_mode"] = orig["network_mode"]
                 else:
                     del conf["network_mode"]
-                changed = True
+                changed.append(str(name))
         return changed
 
+    def legacy_network_services(self, compose_dir):
+        """Services whose `network_mode: none` in the main compose file MAY
+        come from Docker-Shell <= 1.3 (which wrote the isolation there):
+        a backup made by such a version exists and does not have the entry.
+
+        That is a hint, not proof — the user may have added the line
+        later. The entry is therefore only ever removed after asking
+        (undo_legacy_network=True on reset_compose / set_network /
+        write_override)."""
+        path = find_compose_file(compose_dir)
+        backup = Path(compose_dir) / LEGACY_BACKUP_NAME
+        if not path or not backup.is_file():
+            return []
+        try:
+            return self._strip_legacy_network(load_compose_yaml(path),
+                                              load_compose_yaml(backup))
+        except (OSError, yaml.YAMLError):
+            return []
+
     def _undo_legacy_network(self, compose_dir, scope=None):
-        """Docker-Shell <= 1.3 switched the network off by writing
-        `network_mode: none` into the main compose file (after backing the
-        original up). Take those entries out again; entries the original
-        already had are the user's and stay.
+        """Take the isolation written by Docker-Shell <= 1.3 out of the
+        main compose file again (see legacy_network_services); entries the
+        backup already had are the user's and stay.
 
         If that was the only thing the old version changed, the untouched
         original is put back instead (comments, layout and exact values
         included) and the backup has done its job."""
         path = find_compose_file(compose_dir)
-        backup = self._backup_path(compose_dir)
-        if not path or not backup.exists():
+        backup = Path(compose_dir) / LEGACY_BACKUP_NAME
+        if not path or not backup.is_file():
             return False
         try:
             main = load_compose_yaml(path)
@@ -1804,47 +2734,60 @@ class DockerBackend:
         except (OSError, yaml.YAMLError):
             pass
 
-        if restore_original:
-            shutil.copy2(backup, path)
-            backup.unlink()
-            log.info("Main compose restored from its backup: %s", path)
-        else:
-            _write_atomic(path, dump_compose_yaml(main))
-            log.info("Legacy network isolation removed from %s", path)
-        self._volume_cache.pop(str(path), None)
+        with self._transaction(compose_dir):
+            if restore_original:
+                shutil.copy2(backup, path)
+                backup.unlink()
+                log.info("Main compose restored from its backup: %s", path)
+            else:
+                _write_atomic(path, dump_compose_yaml(main))
+                log.info("Legacy network isolation removed from %s", path)
+            self._volume_cache.clear()
         return True
 
-    def reset_compose(self, compose_dir):
+    # ── Reset ──────────────────────────────────────────────────
+
+    def reset_compose(self, compose_dir, undo_legacy_network=False,
+                      remove_unclear_override=False):
         """Reset: remove Docker-Shell's override file (and with it every
-        non-permanent setting), give back an override file of the user that
-        was set aside, and undo network isolation written into the main
-        compose file by Docker-Shell <= 1.3.
+        non-permanent setting) and give back an override file of the user
+        that was set aside.
 
         Changes made with "Make permanent" / "Remove share" are part of the
-        main compose file and stay.
+        main compose file and stay. The main compose file is not touched —
+        unless the caller asked the user and passes
+        undo_legacy_network=True (see legacy_network_services).
+
+        An override file that only LOOKS like Docker-Shell's is left alone
+        unless remove_unclear_override=True (the user confirmed it).
 
         Returns (success: bool, error_message: str | None)
         """
-        try:
+        def change():
             base = find_compose_file(compose_dir)
-            if base:
-                override = override_path_for(base)
-                if override.exists():
-                    try:
-                        kind = self._classify_override(load_compose_yaml(override))
-                    except (OSError, yaml.YAMLError):
-                        kind = "foreign"
-                    if kind != "foreign":
-                        override.unlink()
-                        log.info("Override deleted: %s", override)
-                own = self.override_backup_path(compose_dir)
-                if own.exists() and not override.exists():
-                    os.replace(str(own), str(override))
-                    log.info("Original override restored: %s", override)
+            if not base:
+                return
+            overrides = find_override_files(compose_dir)
+            slot = overrides[0] if overrides else override_path_for(base)
+            if overrides:
+                try:
+                    kind = self._classify_override(load_compose_yaml(slot), slot)
+                except (OSError, yaml.YAMLError):
+                    kind = "foreign"
+                if kind in ("current", "legacy") or (
+                        kind == "unclear" and remove_unclear_override):
+                    slot.unlink()
+                    log.info("Override deleted: %s", slot)
+            user_override = self.override_backup_path(compose_dir)
+            if user_override.exists() and not slot.exists():
+                os.replace(str(user_override), str(slot))
+                log.info("Original override restored: %s", slot)
+            if undo_legacy_network:
                 self._undo_legacy_network(compose_dir)
+            self._volume_cache.clear()
 
-            return self.apply_compose(compose_dir)
-
+        try:
+            return self.run_and_apply(compose_dir, change)
         except Exception as e:
             return False, tr("Reset failed: {}").format(e)
 
@@ -1973,6 +2916,7 @@ class DockerShellApp(ctk.CTk):
         self.current_status = None         # dict from get_status()
         self._ram_gb = 1                   # value of the RAM stepper
         self._ram_exact = None             # exact limit in bytes, if not whole GB
+        self._asked_writable = set()       # projects already asked about old masks
 
         self.main_frame = ctk.CTkFrame(self, fg_color="transparent")
         self.main_frame.pack(fill="both", expand=True, padx=14, pady=12)
@@ -1999,7 +2943,13 @@ class DockerShellApp(ctk.CTk):
         self.panel_selection.pack_forget()
         self.panel_config.pack(fill="both", expand=True)
         self._load_status(container)
-        self.after(150, lambda: self._check_orphaned_masks(container))
+        self.after(150, lambda: self._check_health(container))
+
+    def _check_health(self, container):
+        """Things in the project that need the user's attention before
+        the next change (asked once when the panel opens)."""
+        self._check_orphaned_masks(container)
+        self._check_writable_masks(self.selected_container or container)
 
     def _check_orphaned_masks(self, container):
         """Warn about masks whose host folders were deleted — they would
@@ -2024,16 +2974,39 @@ class DockerShellApp(ctk.CTk):
                    ).format(listing),
                 parent=self):
             return
+        self._run_action(
+            lambda: self.backend.remove_orphaned_masks(compose_dir,
+                                                       service_name),
+            "{}")
+
+    def _check_writable_masks(self, container):
+        """Masks created by Docker-Shell <= 1.3 are writable: a container
+        can write into the shared sacrificial folder. Offer to fix that."""
+        compose_dir = container.get("compose_dir")
+        if not compose_dir or compose_dir in self._asked_writable:
+            return
+        self._asked_writable.add(compose_dir)
         try:
-            self.backend.remove_orphaned_masks(compose_dir, service_name)
-            success, err = self.backend.apply_compose(compose_dir)
-            if not success:
-                messagebox.showerror(tr("Error"), err, parent=self)
-                return
-            self._reload_after_apply(container, compose_dir)
-        except Exception as e:
-            log.exception("Orphan removal failed")
-            messagebox.showerror(tr("Error"), str(e), parent=self)
+            found = self.backend.find_writable_masks(compose_dir)
+        except Exception:
+            log.exception("Mask check failed")
+            return
+        if not found:
+            return
+        listing = "\n".join(
+            f"• {service}: {dest}"
+            for service, dests in sorted(found.items()) for dest in dests)
+        if not messagebox.askyesno(
+                tr("Writable masks"),
+                tr("These hidden folders are masked with a WRITABLE mount "
+                   "(created by an older Docker-Shell version):\n\n{}\n\n"
+                   "A container can write into such a mask, and whatever it "
+                   "writes shows up in every other hidden folder.\n\nMake "
+                   "them read-only now? The containers are restarted."
+                   ).format(listing),
+                parent=self):
+            return
+        self._run_action(lambda: self.backend.harden_masks(compose_dir), "{}")
 
     # ── Panel 1 — container selection ──────────────────────────
 
@@ -2396,6 +3369,11 @@ class DockerShellApp(ctk.CTk):
             if status["hidden_subfolders"]:
                 notes.append(tr("{} subfolder(s) hidden").format(
                     status["hidden_subfolders"]))
+            if status.get("mount_points", 1) > 1:
+                # Mounted at several container paths: the most permissive
+                # one is shown, and every action covers all of them
+                notes.append(tr("{} mount points").format(
+                    status["mount_points"]))
             if notes:
                 mount_display += f" ({', '.join(notes)})"
             self.banner_new_mount.pack_forget()
@@ -2490,9 +3468,9 @@ class DockerShellApp(ctk.CTk):
         if enable_network == bool(status.get("is_isolated")):
             config["enable_network"] = enable_network
         # Mounted, but neither the compose file nor our own state says
-        # where: keep the container path the folder has right now
-        if status.get("live_dest"):
-            config["new_dest"] = status["live_dest"]
+        # where: keep the container paths the folder has right now
+        if status.get("live_dests"):
+            config["live_dests"] = list(status["live_dests"])
         return config
 
     def _ask_new_dest_if_needed(self, config):
@@ -2512,25 +3490,98 @@ class DockerShellApp(ctk.CTk):
         config["new_dest"] = dest
         return True
 
-    def _run_guarded(self, compose_dir, action):
-        """Run a backend action. If the project already has an override file
-        of its own, ask before setting it aside. Returns the action's
-        result, or None if the user declined."""
-        try:
-            return action()
-        except ForeignOverrideError as e:
-            if not messagebox.askyesno(
+    def _run_guarded(self, compose_dir, change):
+        """Run a change through the backend and bring the project up — all
+        or nothing, see DockerBackend.run_and_apply. If the project has an
+        override file that is not (or not surely) Docker-Shell's, ask what
+        to do with it first.
+
+        Returns (success, error message) or None if the user declined."""
+        override = None
+        while True:
+            try:
+                return self.backend.run_and_apply(compose_dir, change,
+                                                  override=override)
+            except UnclearOverrideError as e:
+                if override:
+                    raise
+                answer = messagebox.askyesnocancel(
                     APP_TITLE,
-                    tr("This project already has an override file that "
-                       "Docker-Shell did not create:\n{}\n\nDocker-Shell "
-                       "needs an override file of its own. Move yours to\n{}\n"
-                       "and continue? Its settings stop applying until "
-                       "\"Reset project\" puts it back.").format(
+                    tr("This project has an override file that looks like "
+                       "one written by an older Docker-Shell version — but "
+                       "that cannot be told for sure:\n{}\n\nYes: it is "
+                       "Docker-Shell's, take it over.\nNo: it is mine — "
+                       "move it to\n{}\nuntil \"Reset project\" puts it "
+                       "back.").format(
                         e.path, self.backend.override_backup_path(compose_dir)),
-                    parent=self):
-                return None
-            self.backend.adopt_foreign_override(compose_dir)
-            return action()
+                    parent=self)
+                if answer is None:
+                    return None
+                override = "claim" if answer else "adopt"
+            except ForeignOverrideError as e:
+                if override:
+                    raise
+                if not messagebox.askyesno(
+                        APP_TITLE,
+                        tr("This project already has an override file that "
+                           "Docker-Shell did not create:\n{}\n\nDocker-Shell "
+                           "needs an override file of its own. Move yours to\n{}\n"
+                           "and continue? Its settings stop applying until "
+                           "\"Reset project\" puts it back.").format(
+                            e.path,
+                            self.backend.override_backup_path(compose_dir)),
+                        parent=self):
+                    return None
+                override = "adopt"
+
+    def _ask_legacy_network(self, compose_dir):
+        """Docker-Shell <= 1.3 wrote network isolation into the main compose
+        file. Whether a `network_mode: none` there is such a leftover or the
+        user's own setting cannot be told for sure — so ask. Returns True
+        if the entries shall be removed."""
+        try:
+            services = self.backend.legacy_network_services(compose_dir)
+        except Exception:
+            log.exception("Legacy network check failed")
+            return False
+        if not services:
+            return False
+        return bool(messagebox.askyesno(
+            APP_TITLE,
+            tr("The main compose file sets network_mode: none for: {}\n\n"
+               "A backup made by an older Docker-Shell version does not "
+               "contain that. If that version switched the network off for "
+               "you, the entry can be removed from the main compose file "
+               "now.\n\nRemove it? Choose No if you added it yourself."
+               ).format(", ".join(services)),
+            parent=self))
+
+    def _run_action(self, change, failed_text, reload=True, config=None):
+        """Common frame of the action buttons: run the change, show errors,
+        refresh the panel. Returns True on success."""
+        container = self.selected_container
+        compose_dir = container["compose_dir"]
+        try:
+            if config is not None and config.get("enable_network") \
+                    and self._ask_legacy_network(compose_dir):
+                config["undo_legacy_network"] = True
+            result = self._run_guarded(compose_dir, change)
+            if result is None:
+                return False
+            success, err = result
+            if not success:
+                messagebox.showerror(tr("Error"), err, parent=self)
+                return False
+            if reload:
+                # compose up recreated the container, the old ID is stale ->
+                # re-resolve and refresh the panel
+                self._reload_after_apply(container, compose_dir)
+            return True
+        except Exception as e:
+            log.exception("Action failed")
+            messagebox.showerror(
+                tr("Error"), failed_text.format(e), parent=self)
+            return False
 
     # ── Action: OK (apply) ─────────────────────────────────────
 
@@ -2547,28 +3598,12 @@ class DockerShellApp(ctk.CTk):
         if not self._ask_new_dest_if_needed(config):
             return
 
-        def action():
-            # 1. Regenerate the override file (folder, RAM, network)
-            self.backend.write_override(compose_dir, service_name, config)
-            # 2. Run docker compose up -d
-            return self.backend.apply_compose(compose_dir)
-
-        try:
-            result = self._run_guarded(compose_dir, action)
-            if result is None:
-                return
-            success, err = result
-            if not success:
-                messagebox.showerror(tr("Error"), err, parent=self)
-                return
-
+        if self._run_action(
+                lambda: self.backend.write_override(
+                    compose_dir, service_name, config),
+                tr("Apply failed:\n{}"), reload=False, config=config):
             # Success -> close silently (Q&A3 F10)
             self.quit()
-
-        except Exception as e:
-            log.exception("Apply failed")
-            messagebox.showerror(
-                tr("Error"), tr("Apply failed:\n{}").format(e), parent=self)
 
     # ── Action: unmask ─────────────────────────────────────────
 
@@ -2582,29 +3617,12 @@ class DockerShellApp(ctk.CTk):
         service_name = container.get("service_name", container["name"])
 
         config = self._collect_config("ro")   # unmask -> everything RO
-        config["reset_subtree"] = True        # incl. individually hidden subfolders
+        config["reset_subtree"] = True        # incl. hidden subfolders
 
-        def action():
-            self.backend.write_override(compose_dir, service_name, config)
-            return self.backend.apply_compose(compose_dir)
-
-        try:
-            result = self._run_guarded(compose_dir, action)
-            if result is None:
-                return
-            success, err = result
-            if not success:
-                messagebox.showerror(tr("Error"), err, parent=self)
-                return
-
-            # compose up recreated the container, the old ID is stale ->
-            # re-resolve and refresh the panel
-            self._reload_after_apply(container, compose_dir)
-
-        except Exception as e:
-            log.exception("Unmask failed")
-            messagebox.showerror(
-                tr("Error"), tr("Unmask failed:\n{}").format(e), parent=self)
+        self._run_action(
+            lambda: self.backend.write_override(
+                compose_dir, service_name, config),
+            tr("Unmask failed:\n{}"), config=config)
 
     # ── Action: make permanent ─────────────────────────────────
 
@@ -2622,33 +3640,14 @@ class DockerShellApp(ctk.CTk):
         if not self._ask_new_dest_if_needed(config):
             return
 
-        def action():
-            # Ask about a foreign override BEFORE the main file is touched
-            self.backend.check_override(compose_dir)
-            self.backend.persist_to_main(compose_dir, service_name, config)
-            self.backend.write_override(compose_dir, service_name, config)
-            return self.backend.apply_compose(compose_dir)
-
-        try:
-            result = self._run_guarded(compose_dir, action)
-            if result is None:
-                return
-            success, err = result
-            if not success:
-                messagebox.showerror(tr("Error"), err, parent=self)
-                return
-
-            self._reload_after_apply(container, compose_dir)
+        if self._run_action(
+                lambda: self.backend.persist_to_main(
+                    compose_dir, service_name, config),
+                tr("Make permanent failed:\n{}"), config=config):
             self.lbl_status.configure(
                 text=self.lbl_status.cget("text") + "\n✔ "
                 + tr("Saved to the main compose file — survives a reset now."),
             )
-
-        except Exception as e:
-            log.exception("Persist failed")
-            messagebox.showerror(
-                tr("Error"), tr("Make permanent failed:\n{}").format(e),
-                parent=self)
 
     # ── Action: remove share ───────────────────────────────────
 
@@ -2669,25 +3668,11 @@ class DockerShellApp(ctk.CTk):
                 parent=self):
             return
 
-        try:
-            result = self._run_guarded(
-                compose_dir,
-                lambda: self.backend.remove_share(
-                    compose_dir, service_name, str(self.target_folder)))
-            if result is None:
-                return
-            success, err = result
-            if not success:
-                messagebox.showerror(tr("Error"), err, parent=self)
-                return
-
-            self._reload_after_apply(container, compose_dir)
-
-        except Exception as e:
-            log.exception("Remove share failed")
-            messagebox.showerror(
-                tr("Error"), tr("Remove share failed:\n{}").format(e),
-                parent=self)
+        self._run_action(
+            lambda: self.backend.remove_share(
+                compose_dir, service_name, str(self.target_folder),
+                apply=False),
+            tr("Remove share failed:\n{}"))
 
     def _reload_after_apply(self, container, compose_dir):
         """Re-resolve the container after compose up and refresh the panel."""
@@ -2723,7 +3708,26 @@ class DockerShellApp(ctk.CTk):
             return
 
         try:
-            success, err = self.backend.reset_compose(compose_dir)
+            # An override that only LOOKS like ours is not deleted unasked
+            remove_unclear = False
+            kind, ov_path = self.backend.override_kind(compose_dir)
+            if kind == "unclear":
+                answer = messagebox.askyesnocancel(
+                    tr("Reset project"),
+                    tr("The override file of this project looks like one "
+                       "written by an older Docker-Shell version — but that "
+                       "cannot be told for sure:\n{}\n\nYes: it is "
+                       "Docker-Shell's, remove it.\nNo: it is mine, keep "
+                       "it.").format(ov_path),
+                    parent=self)
+                if answer is None:
+                    return
+                remove_unclear = answer
+            undo_network = self._ask_legacy_network(compose_dir)
+
+            success, err = self.backend.reset_compose(
+                compose_dir, undo_legacy_network=undo_network,
+                remove_unclear_override=remove_unclear)
             if not success:
                 messagebox.showerror(tr("Error"), err, parent=self)
                 return
