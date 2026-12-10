@@ -19,6 +19,9 @@ echo "=== Docker-Shell setup ==="
 
 # 0. Sanity checks
 command -v python3 >/dev/null || { echo "ERROR: python3 not found."; exit 1; }
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || {
+    echo "ERROR: Python 3.9 or newer is required (found $(python3 --version 2>&1))."
+    exit 1; }
 command -v docker  >/dev/null || { echo "ERROR: docker not found."; exit 1; }
 docker compose version >/dev/null 2>&1 || {
     echo "ERROR: Docker Compose v2 ('docker compose') is required."; exit 1; }
@@ -27,6 +30,10 @@ python3 -c "import tkinter" 2>/dev/null || {
     echo "  Debian/Ubuntu/Mint: sudo apt install python3-tk"
     echo "  Fedora:             sudo dnf install python3-tkinter"
     echo "  Arch:               sudo pacman -S tk"
+    exit 1; }
+python3 -c "import venv, ensurepip" 2>/dev/null || {
+    echo "ERROR: the Python venv module is missing. Install it first, e.g.:"
+    echo "  Debian/Ubuntu/Mint: sudo apt install python3-venv"
     exit 1; }
 
 # 1. Directories
@@ -37,16 +44,19 @@ mkdir -p "${INSTALL_DIR}" "${TEMP_LEER}" "${BIN_DIR}"
 echo "[2/5] Installing app to ${INSTALL_DIR}..."
 cp "${SOURCE_DIR}/docker_shell.py" "${APP}"
 chmod +x "${APP}"
-if compgen -G "${SOURCE_DIR}/lang/*.yml" >/dev/null; then
+for lang_file in "${SOURCE_DIR}/lang/"*.yml "${SOURCE_DIR}/lang/"*.yaml; do
+    [ -e "${lang_file}" ] || continue          # pattern without a match
     mkdir -p "${INSTALL_DIR}/lang"
-    cp "${SOURCE_DIR}/lang/"*.yml "${INSTALL_DIR}/lang/"
-fi
+    cp "${lang_file}" "${INSTALL_DIR}/lang/"
+done
 
 # 3. Virtual environment + dependencies
-if [ -d "${VENV_DIR}" ]; then
+# (a venv directory without pip is the leftover of a failed attempt)
+if [ -x "${VENV_DIR}/bin/pip" ]; then
     echo "[3/5] venv already exists — skipping creation."
 else
     echo "[3/5] Creating venv at ${VENV_DIR}..."
+    rm -rf "${VENV_DIR}"
     python3 -m venv "${VENV_DIR}"
 fi
 "${VENV_DIR}/bin/pip" install --quiet --upgrade -r "${SOURCE_DIR}/requirements.txt"
@@ -101,4 +111,8 @@ echo ""
 echo "CLI:          docker-shell <folder>"
 [ -n "${INSTALLED_FM}" ] && echo "File manager: ${INSTALLED_FM}"
 echo "Mask folder:  ${TEMP_LEER}"
+if [ -n "$(ls -A "${TEMP_LEER}" 2>/dev/null)" ]; then
+    echo "WARNING: the mask folder is not empty. Its contents are visible to"
+    echo "         every container in each hidden folder — please clean it up."
+fi
 echo "Config file:  ${XDG_CONFIG_HOME:-$HOME/.config}/docker-shell/config.yml (optional)"

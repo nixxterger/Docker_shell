@@ -8,18 +8,39 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      DOCKER_SHELL_TESTS_STRICT: "1"   # a skipped suite fails the job
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.12"]
     steps:
       - uses: actions/checkout@v5
 
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
-      - name: Install PyYAML (GUI deps are stubbed in the tests)
-        run: pip install PyYAML
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          pip install -r requirements.txt
 
       - name: Syntax check
-        run: python -m py_compile docker_shell.py tests/test_e2e.py
+        run: |
+          python -m py_compile docker_shell.py tests/*.py
+          bash -n setup.sh
+          bash -n uninstall.sh
 
-      - name: End-to-end tests (throwaway alpine container)
+      - name: Unit tests (no Docker, no GUI)
+        run: python tests/test_unit.py
+
+      - name: End-to-end tests (throwaway alpine containers)
         run: python tests/test_e2e.py
+
+      - name: GUI smoke test (headless)
+        run: xvfb-run -a python tests/test_gui_smoke.py
+
+      - name: GUI against real containers (headless)
+        run: xvfb-run -a python tests/test_gui_docker.py

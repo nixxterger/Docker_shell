@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # ── Docker-Shell uninstall ───────────────────────────────────────
 # Removes the app, venv, launcher and file manager integrations.
-# NOTE: docker-compose.override.yml files written into your compose
-# projects are NOT touched — remove them per project (or use the tool's
-# "Reset project" beforehand).
+# NOTE: files written into your compose projects are NOT touched:
+#   <compose>.override.<ext>     e.g. compose.override.yaml — the settings
+#   .docker_shell_compose_bak    main compose file before its first edit
+#   .docker_shell_override_bak   an override file of your own, set aside
+# Use the tool's "Reset project" in each project BEFORE uninstalling;
+# overrides left behind still point at the mask folder removed here.
 
 set -euo pipefail
 
@@ -29,4 +32,5 @@ if [ -d "${CONFIG_DIR}" ]; then
     esac
 fi
 
-echo "Done. Per-project docker-compose.override.yml files were left in place."
+echo "Done. Files inside your compose projects (*.override.y*ml,"
+echo ".docker_shell_compose_bak, .docker_shell_override_bak) were left in place."
