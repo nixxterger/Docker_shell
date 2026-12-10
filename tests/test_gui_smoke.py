@@ -27,6 +27,9 @@ class FakeBackend:
         self.writable = {}            # what find_writable_masks reports
         self.stuck = False            # the container ignores a change (a
                                       # mount the tool does not manage)
+        self.gone = False             # the container is not listed any more
+        self.stale = False            # the view of the window is outdated
+        self.projects = []            # (project, container) of every change
         self.ds = None
 
     def _becomes(self, mode):
@@ -38,11 +41,19 @@ class FakeBackend:
         return Path(compose_dir) / ".docker_shell_override_bak"
 
     def scan_containers(self, target_folder=None):
+        standalone = {"id": "c2", "name": "standalone", "service_name": None,
+                      "compose_dir": None, "warning": True}
+        if self.gone:
+            return [standalone]
         return [
             {"id": "c1", "name": "proj-app-1", "service_name": "app",
-             "compose_dir": "/proj", "warning": False, "new_mount": False},
-            {"id": "c2", "name": "standalone", "service_name": None,
-             "compose_dir": None, "warning": True},
+             "compose_dir": "/proj", "project": "proj", "warning": False,
+             "new_mount": False},
+            # same folder and service, but ANOTHER project
+            {"id": "c3", "name": "twin-app-1", "service_name": "app",
+             "compose_dir": "/proj", "project": "twin", "warning": False,
+             "new_mount": False},
+            standalone,
         ]
 
     def get_status(self, cid, folder, compose_dir=None, service_name=None):
@@ -65,8 +76,13 @@ class FakeBackend:
     def override_kind(self, compose_dir):
         return self.kind, Path(compose_dir) / "compose.override.yaml"
 
-    def run_and_apply(self, compose_dir, change=None, override=None):
+    def run_and_apply(self, compose_dir, change=None, override=None,
+                      project=None, container=None):
         """Like the real one: all or nothing, the change runs inside."""
+        self.projects.append((project, container))
+        if self.stale:
+            self.stale = False
+            raise self.ds.StaleViewError("the container has been replaced")
         if self.raise_once and override is None:
             error = {"foreign": self.ds.ForeignOverrideError,
                      "unclear": self.ds.UnclearOverrideError}[self.raise_once]
@@ -93,7 +109,12 @@ class FakeBackend:
         return True, None
 
     def reset_compose(self, compose_dir, undo_legacy_network=False,
-                      remove_unclear_override=False):
+                      remove_unclear_override=False, project=None,
+                      container=None):
+        self.projects.append((project, container))
+        if self.stale:
+            self.stale = False
+            raise self.ds.StaleViewError("the container has been replaced")
         self.calls.append(("reset", undo_legacy_network,
                            remove_unclear_override))
         return True, None
@@ -153,7 +174,7 @@ def main():
         quits = []
         app.quit = lambda: quits.append(True)
         app.update()
-        container = backend.scan_containers()[0]
+        container = backend.scan_containers()[1]     # of project "twin"
         mib, gib = ds.MIB, ds.GIB
 
         def show(st):
@@ -359,6 +380,42 @@ def main():
         backend.stuck = False
         warnings.clear()
         T.ok("a result that differs from the request is shown, window stays open")
+
+        # ── applied, but afterwards the container cannot be found ──
+        show(status("rw"))
+        quits.clear()
+        backend.gone = True
+        app.dropdown_mount.set("Hidden (masked)")
+        app._on_apply()
+        assert [c[0] for c in backend.calls] == ["write_override", "apply"]
+        assert len(warnings) == 1 and "is unknown" in warnings[0][1], warnings
+        assert quits == [], "closed without knowing the result"
+        assert "could not be read" in app.lbl_status.cget("text")
+        backend.gone = False
+        warnings.clear()
+        T.ok("a result that cannot be read is not taken for a good one")
+
+        # ── the panel's view is outdated: nothing is applied, it reloads ──
+        for press in (app._on_apply, app._on_reset_project):
+            show(status("rw"))
+            quits.clear()
+            backend.stale = True
+            backend.status = status("masked")   # what is true by now
+            app.dropdown_mount.set("Read-Only")
+            press()
+            assert [c[0] for c in backend.calls] == [], backend.calls
+            assert len(warnings) == 1 and "replaced" in warnings[0][1], warnings
+            assert quits == [] and errors == []
+            assert "Hidden (masked)" in app.lbl_status.cget("text")
+            assert app.dropdown_mount.get() == "Hidden (masked)"
+            warnings.clear()
+        T.ok("an outdated view changes nothing: the panel reloads and says so")
+
+        # ── every change was made for the container the panel shows ──
+        assert backend.projects and set(backend.projects) == {("twin", "c3")}, \
+            set(backend.projects)
+        assert app._find_container("app", "/proj")["id"] == "c3"
+        T.ok("changes and resets name the project and container of the panel")
 
         # ── status cannot be read: nothing may be applied ──
         show(None)

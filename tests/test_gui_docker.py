@@ -126,12 +126,20 @@ def main():
         assert memory_limit() == 3 * ds.GIB
         older.dropdown_mount.set("Read-Write")   # only the folder is changed
         older._on_apply()
+        # what the older window shows is out of date: nothing is applied,
+        # it says so and shows the current status
+        assert len(warnings) == 1 and "replaced" in warnings[0][1], warnings
+        warnings.clear()
+        assert exec_in(["touch", "/code/x"])[0] != 0
+        assert "3 GB" in older.lbl_status.cget("text")
+        older.dropdown_mount.set("Read-Write")
+        older._on_apply()
         assert exec_in(["touch", "/code/x"])[0] == 0
         (code / "x").unlink()
         assert memory_limit() == 3 * ds.GIB, \
             "the older window reset the RAM limit"
         assert exec_in(["ls", "-A", "/documents"]) == (0, "")
-        T.ok("an older window leaves the RAM limit of a newer one alone")
+        T.ok("an older window is told it is outdated; the RAM limit stays")
 
         # ── unmask, then reset ──
         app = open_panel(docs)

@@ -211,8 +211,23 @@ _DE = {
         "Dieses Projekt hat mehr als eine Override-Datei:\n{}\n\nCompose lädt nur die erste. Behalte eine einzige Override-Datei und versuche es erneut.",
     "This project was started with an env file that no longer exists:\n{}\n\nWithout it Compose would read the project differently. Put the file back (or restart the project without it) and try again.":
         "Dieses Projekt wurde mit einer Env-Datei gestartet, die es nicht mehr gibt:\n{}\n\nOhne sie würde Compose das Projekt anders lesen. Lege die Datei zurück (oder starte das Projekt ohne sie neu) und versuche es erneut.",
-    "COMPOSE_FILE is set for this project:\n{}\n\nCompose then reads exactly these files and no longer loads the override file by itself, so Docker-Shell's settings would be gone with your next `docker compose up`. Remove COMPOSE_FILE (environment or .env) and try again.":
-        "Für dieses Projekt ist COMPOSE_FILE gesetzt:\n{}\n\nCompose liest dann genau diese Dateien und lädt die Override-Datei nicht mehr von selbst – die Einstellungen von Docker-Shell wären mit deinem nächsten `docker compose up` verschwunden. Entferne COMPOSE_FILE (Umgebung oder .env) und versuche es erneut.",
+    "COMPOSE_FILE is set for this project:\n{}\n\nCompose then reads exactly these files instead of looking for the compose file and its override itself. Docker-Shell adds and removes the override file, and a fixed list cannot follow that. Remove COMPOSE_FILE (environment or .env) and try again.":
+        "Für dieses Projekt ist COMPOSE_FILE gesetzt:\n{}\n\nCompose liest dann genau diese Dateien, statt die Compose-Datei und ihr Override selbst zu suchen. Docker-Shell legt die Override-Datei an und entfernt sie wieder – einer festen Liste kann das nicht folgen. Entferne COMPOSE_FILE (Umgebung oder .env) und versuche es erneut.",
+    "These files could NOT be put back as they were:\n{}\n\nThe project was not started again. Check the files by hand before you start it.":
+        "Diese Dateien konnten NICHT in ihren alten Zustand zurückgesetzt werden:\n{}\n\nDas Projekt wurde nicht erneut gestartet. Prüfe die Dateien von Hand, bevor du es startest.",
+    "Docker did not say which project runs from this folder:\n{}\n\nNothing was changed. Try again.":
+        "Docker hat nicht mitgeteilt, welches Projekt aus diesem Ordner läuft:\n{}\n\nEs wurde nichts geändert. Versuche es erneut.",
+    "This window was opened for the project '{}', but that is not what runs from this folder now ({}).\n\nNothing was changed. Close the window and open it again.":
+        "Dieses Fenster wurde für das Projekt '{}' geöffnet, aus diesem Ordner läuft inzwischen aber etwas anderes ({}).\n\nEs wurde nichts geändert. Schließe das Fenster und öffne es erneut.",
+    "no project": "kein Projekt",
+    "The container this window shows has been replaced since its status was read: the project was changed or restarted in the meantime.\n\nNothing was changed. Check the current status and try again.":
+        "Der in diesem Fenster gezeigte Container wurde ersetzt, seit sein Status gelesen wurde: Das Projekt wurde zwischenzeitlich geändert oder neu gestartet.\n\nEs wurde nichts geändert. Prüfe den aktuellen Status und versuche es erneut.",
+    "The container path {} of service '{}' is already in use:\n{}\n\nA folder cannot be mounted where something else is mounted. Use another container path for this folder (settings: \"Adding new folders\"), or remove the other share first.":
+        "Der Containerpfad {} des Dienstes '{}' ist bereits belegt:\n{}\n\nEin Ordner kann nicht dort eingebunden werden, wo schon etwas anderes eingebunden ist. Verwende einen anderen Containerpfad für diesen Ordner (Einstellungen: \"Neue Ordner aufnehmen\") oder entferne zuerst die andere Freigabe.",
+    "Applied — but the container could not be read afterwards. Use 'Back' to reload the status.":
+        "Angewendet – der Container konnte danach aber nicht gelesen werden. Mit 'Zurück' den Status neu laden.",
+    "The change was applied, but the container could not be read afterwards (it may have stopped right after the start).\n\nWhether it treats this folder as requested is unknown. Use 'Back' to reload the list and check the status.":
+        "Die Änderung wurde angewendet, der Container konnte danach aber nicht gelesen werden (möglicherweise hat er sich direkt nach dem Start beendet).\n\nOb er diesen Ordner wie gewünscht behandelt, ist unbekannt. Lade mit 'Zurück' die Liste neu und prüfe den Status.",
     "The change was applied, but the container does not treat this folder as requested.\n\nRequested: {}\nIn the container: {}\n\nA folder above it, or a mount Docker-Shell does not manage, decides here.":
         "Die Änderung wurde angewendet, aber der Container behandelt diesen Ordner nicht wie gewünscht.\n\nGewünscht: {}\nIm Container: {}\n\nHier entscheidet ein Ordner darüber oder eine Einbindung, die Docker-Shell nicht verwaltet.",
     "Another Docker-Shell window is changing this project right now. Try again in a moment.":
@@ -665,6 +680,25 @@ def _volume_entry(source, dest, read_only=False):
     return _esc(f"{source}:{dest}" + (":ro" if read_only else ""))
 
 
+class RestoreError(RuntimeError):
+    """Project files could not be put back as they were. `paths`: which;
+    `cause`: the error that made the undo necessary, if any."""
+
+    def __init__(self, paths, cause=None):
+        self.paths = [str(p) for p in paths]
+        self.cause = cause
+        text = tr(
+            "These files could NOT be put back as they were:\n{}\n\nThe "
+            "project was not started again. Check the files by hand before "
+            "you start it.").format("\n".join(self.paths))
+        super().__init__(f"{cause}\n\n{text}" if cause else text)
+
+
+class StaleViewError(ValueError):
+    """The container a window shows is not the project's container any
+    more: what the window displays (and would send) is out of date."""
+
+
 class ForeignOverrideError(Exception):
     """The project has an override file that Docker-Shell did not write.
 
@@ -707,6 +741,8 @@ class DockerBackend:
         self._projects = {}     # compose dir -> how the project is running
         self._pinned = set()    # compose dirs whose project info must not
                                 # change under a running change
+        self._expected = {}     # compose dir -> the project a running
+                                # change was started for
         self._locks = {}        # compose dir -> [fd, depth]
         self._open_tx = set()   # compose dirs with a transaction in progress
         self._claimed = set()   # override files confirmed as Docker-Shell's
@@ -767,7 +803,8 @@ class DockerBackend:
 
     @staticmethod
     def _empty_info():
-        return {"names": [], "config_files": [], "env_files": [], "running": []}
+        return {"names": [], "config_files": [], "env_files": [],
+                "running": [], "ids": []}
 
     @staticmethod
     def _note_container(info, data):
@@ -775,6 +812,8 @@ class DockerBackend:
         name = labels.get(_LABEL + "project")
         if name and name not in info["names"]:
             info["names"].append(name)
+        if data.get("Id"):
+            info["ids"].append(str(data["Id"]))
         base = labels.get(_LABEL + "project.working_dir") or ""
         for label, field in (("project.config_files", "config_files"),
                              ("project.environment_file", "env_files")):
@@ -796,17 +835,25 @@ class DockerBackend:
         if key in self._projects and (not refresh or key in self._pinned):
             return self._projects[key]
         info = self._empty_info()
-        out, _, rc = self._run(
+        out, err, rc = self._run(
             ["docker", "ps", "-aq", "--filter",
              f"label={_LABEL}project.working_dir={compose_dir}"])
+        if rc != 0:
+            # NOT the same as "nothing runs here": without the labels the
+            # project would be addressed by a guessed name
+            info["error"] = (err or "").strip() or f"docker ps: rc={rc}"
         ids = out.split() if rc == 0 else []
         if ids:
-            out, _, _ = self._run(["docker", "inspect"] + ids)
+            out, err, rc = self._run(["docker", "inspect"] + ids)
             try:
-                items = json.loads(out)
+                items = json.loads(out) if rc == 0 else None
             except ValueError:
+                items = None
+            if not isinstance(items, list):
+                info["error"] = ((err or "").strip()
+                                 or f"docker inspect: rc={rc}")
                 items = []
-            for data in items if isinstance(items, list) else []:
+            for data in items:
                 if isinstance(data, dict):
                     self._note_container(info, data)
         self._projects[key] = info
@@ -888,11 +935,32 @@ class DockerBackend:
         true when the window opened may not be true any more."""
         base = self._require_compose_file(compose_dir)
         info = self._project_info(compose_dir, refresh=True)
+        if info.get("error"):
+            raise ValueError(tr(
+                "Docker did not say which project runs from this folder:\n"
+                "{}\n\nNothing was changed. Try again.").format(
+                    info["error"]))
         if len(info["names"]) > 1:
             raise ValueError(tr(
                 "More than one Compose project runs from this folder ({}). "
                 "Docker-Shell cannot tell which one to change.").format(
                     ", ".join(sorted(info["names"]))))
+        expected, shown = self._expected.get(str(compose_dir)) or (None, None)
+        if expected and info["names"] != [expected]:
+            raise ValueError(tr(
+                "This window was opened for the project '{}', but that is "
+                "not what runs from this folder now ({}).\n\nNothing was "
+                "changed. Close the window and open it again.").format(
+                    expected, ", ".join(info["names"]) or tr("no project")))
+        if shown and not any(cid.startswith(shown) for cid in info["ids"]):
+            # Recreated since the window read it — by another window, or
+            # by hand. What the window shows (and what it would leave
+            # untouched) describes a container that is gone.
+            raise StaleViewError(tr(
+                "The container this window shows has been replaced since "
+                "its status was read: the project was changed or restarted "
+                "in the meantime.\n\nNothing was changed. Check the "
+                "current status and try again."))
         allowed = {os.path.realpath(base)} | {
             os.path.realpath(Path(compose_dir) / name)
             for name in OVERRIDE_NAMES}
@@ -918,23 +986,23 @@ class DockerBackend:
                 "Compose only loads the first one. Keep a single override "
                 "file and try again.").format(
                     "\n".join(str(p) for p in overrides)))
-        # COMPOSE_FILE replaces Compose's own search for the files. Docker-
-        # Shell names its files itself, but the next plain `docker compose
-        # up` by the user would start the project WITHOUT the override —
-        # unless the variable names exactly the two files.
+        # COMPOSE_FILE replaces Compose's own search for the files with a
+        # fixed list. Docker-Shell names its files itself, but the user's
+        # own `docker compose up` follows that list: without the override
+        # in it the settings are silently gone, and with the override in
+        # it the project no longer starts once a reset has removed the
+        # file. Neither can be made to work, so such a project is left
+        # alone.
         if "compose_file" not in info:
             info["compose_file"] = self._compose_file_setting(compose_dir, info)
-        named = info["compose_file"]
-        if named is not None and named != [
-                os.path.realpath(base),
-                os.path.realpath(self._override_path(compose_dir))]:
+        if info["compose_file"] is not None:
             raise ValueError(tr(
                 "COMPOSE_FILE is set for this project:\n{}\n\nCompose then "
-                "reads exactly these files and no longer loads the override "
-                "file by itself, so Docker-Shell's settings would be gone "
-                "with your next `docker compose up`. Remove COMPOSE_FILE "
-                "(environment or .env) and try again.").format(
-                    "\n".join(named)))
+                "reads exactly these files instead of looking for the "
+                "compose file and its override itself. Docker-Shell adds "
+                "and removes the override file, and a fixed list cannot "
+                "follow that. Remove COMPOSE_FILE (environment or .env) "
+                "and try again.").format("\n".join(info["compose_file"])))
 
     # ── Locking and undo ───────────────────────────────────────
 
@@ -965,6 +1033,9 @@ class DockerBackend:
                             "project right now. Try again in a moment."))
                     time.sleep(0.1)
             self._locks[key] = [fd, 1]
+            # What Compose resolved earlier may be out of date by now (a
+            # file a service `extends`, an env file): read it again
+            self._volume_cache.clear()
             try:
                 yield
             finally:
@@ -974,21 +1045,24 @@ class DockerBackend:
             os.close(fd)
 
     @staticmethod
-    def _snapshot(compose_dir):
-        """Every file Docker-Shell may touch in the project: for each path
-        (symlink target or None, (content, mode) or None)."""
+    def _file_state(path):
+        """(symlink target or None, (content, mode) or None) of a path."""
+        link = os.readlink(path) if path.is_symlink() else None
+        content = None
+        if path.is_file():       # follows a symlink
+            content = (path.read_bytes(), path.stat().st_mode & 0o7777)
+        return link, content
+
+    @classmethod
+    def _snapshot(cls, compose_dir):
+        """State of every file Docker-Shell may touch in the project."""
         names = (COMPOSE_NAMES + OVERRIDE_NAMES
                  + (BACKUP_NAME, LEGACY_BACKUP_NAME, OVERRIDE_BACKUP_NAME))
         snapshot = {}
         for name in names:
             path = Path(compose_dir) / name
             try:
-                link = os.readlink(path) if path.is_symlink() else None
-                content = None
-                if path.is_file():       # follows a symlink
-                    content = (path.read_bytes(),
-                               path.stat().st_mode & 0o7777)
-                snapshot[path] = (link, content)
+                snapshot[path] = cls._file_state(path)
             except OSError:
                 snapshot[path] = _UNREADABLE
         return snapshot
@@ -996,7 +1070,11 @@ class DockerBackend:
     def _restore(self, snapshot):
         """Put the files back exactly as they were — a symlink as the same
         symlink, with the file behind it. Returns True if anything had
-        changed."""
+        changed.
+
+        Every file is tried, and afterwards every file is LOOKED AT: if
+        one of them is not what it was, that is a RestoreError — an undo
+        that only partly worked must never pass for one that worked."""
         changed = False
         for path, before in snapshot.items():
             if before is _UNREADABLE:
@@ -1023,10 +1101,36 @@ class DockerBackend:
             except OSError:
                 log.exception("Could not restore %s", path)
         self._volume_cache.clear()
+
+        failed = []
+        for path, before in snapshot.items():
+            if before is _UNREADABLE:
+                continue
+            try:
+                now = self._file_state(path)
+            except OSError:
+                now = _UNREADABLE
+            same = now is not _UNREADABLE and now[0] == before[0] and (
+                (now[1] is None) == (before[1] is None)
+                and (now[1] is None or now[1][0] == before[1][0]))
+            if not same:
+                failed.append(path)
+        if failed:
+            log.error("Project files NOT restored: %s", failed)
+            raise RestoreError(failed)
         if changed:
             log.info("Project files restored: %s",
                      next(iter(snapshot)).parent if snapshot else "")
         return changed
+
+    def _undo(self, snapshot, error):
+        """Restore after `error`. An undo that fails is reported together
+        with the error that made it necessary."""
+        try:
+            self._restore(snapshot)
+        except RestoreError as failed:
+            cause = error.cause if isinstance(error, RestoreError) else error
+            raise RestoreError(failed.paths, cause) from error
 
     @contextlib.contextmanager
     def _transaction(self, compose_dir):
@@ -1041,16 +1145,14 @@ class DockerBackend:
             self._open_tx.add(key)
             try:
                 yield
-            except BaseException:
-                try:
-                    self._restore(snapshot)
-                except OSError:
-                    log.exception("Could not restore the project files")
+            except BaseException as error:
+                self._undo(snapshot, error)
                 raise
             finally:
                 self._open_tx.discard(key)
 
-    def run_and_apply(self, compose_dir, change=None, override=None):
+    def run_and_apply(self, compose_dir, change=None, override=None,
+                      project=None, container=None):
         """Run `change()` — a callable that edits the project through this
         backend — and bring the project up. All or nothing: if the change
         or the start fails, the files are put back as they were and the
@@ -1060,8 +1162,16 @@ class DockerBackend:
             "adopt" — it is the user's: set it aside (see
                       adopt_foreign_override)
             "claim" — it was written by an older Docker-Shell: take it over
+        project:  name of the Compose project the caller means (the one of
+                  the container the window shows). If something else runs
+                  from the folder by now, nothing is changed.
+        container: ID of the container the caller's view was read from. If
+                  the project has replaced it since, nothing is changed
+                  (StaleViewError): the view is out of date.
 
-        Returns (success: bool, error_message: str | None)
+        Returns (success: bool, error_message: str | None). Raises
+        ValueError if the change is refused, RestoreError if the files
+        could not be put back after a failure.
         """
         key = str(compose_dir)
         with self._locked(compose_dir):
@@ -1070,8 +1180,10 @@ class DockerBackend:
             # for the check, the start and a possible undo: all three must
             # address the same project in the same way.
             outermost = key not in self._pinned
-            self._project_info(compose_dir, refresh=True)
-            self._pinned.add(key)
+            if outermost:
+                self._project_info(compose_dir, refresh=True)
+                self._pinned.add(key)
+                self._expected[key] = (project, container)
             try:
                 try:
                     self._check_project(compose_dir)
@@ -1081,13 +1193,21 @@ class DockerBackend:
                         self.claim_override(compose_dir)
                     if change:
                         change()
-                except BaseException:
-                    self._restore(snapshot)
+                except BaseException as error:
+                    self._undo(snapshot, error)
+                    if isinstance(error, RestoreError) and error.cause:
+                        raise error.cause    # the files ARE back by now
                     raise
                 success, err = self._up(compose_dir)
                 if success:
                     return True, None
-                if self._restore(snapshot):
+                try:
+                    changed = self._restore(snapshot)
+                except RestoreError as failed:
+                    # Starting again from files that are half old and
+                    # half new would only add to the damage
+                    return False, f"{err}\n\n{failed}"
+                if changed:
                     restored, err2 = self._up(compose_dir)
                     if restored:
                         err += "\n\n" + tr(
@@ -1101,6 +1221,7 @@ class DockerBackend:
             finally:
                 if outermost:
                     self._pinned.discard(key)
+                    self._expected.pop(key, None)
                     self._projects.pop(key, None)   # the labels changed
 
     # ── Main compose file (read side) ──────────────────────────
@@ -1460,7 +1581,9 @@ class DockerBackend:
         svc = state["services"].get(service_name) or {}
         pairs = [(info.get("host"), dest)
                  for dest, info in (svc.get("folders") or {}).items()]
-        pairs += list(state["mounts"].items())
+        # Only THIS service's folders. Container paths are a matter of
+        # each service: what is /work in one of them can be something
+        # else in the next.
         return cls._dests_of(pairs, target)
 
     def _known_dests(self, compose_dir, service_name, state, target,
@@ -1509,7 +1632,7 @@ class DockerBackend:
 
     @staticmethod
     def _empty_state():
-        return {"mounts": {}, "services": {}}
+        return {"services": {}}
 
     def _read_override(self, compose_dir):
         """(path, parsed dict) of the override file, or (None, {})."""
@@ -1660,8 +1783,6 @@ class DockerBackend:
 
     def _state_from_meta(self, meta):
         state = self._empty_state()
-        for host, dest in (meta.get("mounts") or {}).items():
-            state["mounts"][str(host)] = _norm_dest(_unesc(dest))
         for sname, raw in (meta.get("services") or {}).items():
             if not isinstance(raw, dict):
                 continue
@@ -1686,9 +1807,6 @@ class DockerBackend:
     @staticmethod
     def _state_to_meta(state):
         meta = {"version": STATE_VERSION}
-        if state["mounts"]:
-            meta["mounts"] = {host: _esc(dest)
-                              for host, dest in state["mounts"].items()}
         services = {}
         for sname, svc in state["services"].items():
             out = {}
@@ -1715,27 +1833,20 @@ class DockerBackend:
         model (base mounts, masks, 'main folder only', RAM limit)."""
         state = self._empty_state()
         meta = data.get(STATE_KEY) if isinstance(data.get(STATE_KEY), dict) else {}
-        used = {_norm_dest(self._vol_src_dest(vol)[1])
-                for conf in data["services"].values()
-                for vol in conf.get("volumes") or []}
-        for host, dest in (meta.get("mounts") or {}).items():
-            dest = _norm_dest(dest)
-            if dest not in used and any(
-                    self.resolve_container_dests(compose_dir, str(sname), host)
-                    for sname in data["services"]):
-                # v1.3 noted a made-up path for a folder it had hidden
-                # permanently; nothing is mounted there, and the main
-                # compose file knows the real one
-                continue
-            state["mounts"][str(host)] = dest
+        # <= 1.3 kept ONE list "host folder -> container path" for the
+        # whole project. It is only used here, to name the folder behind a
+        # mask — and only after the service's own compose file: the same
+        # container path can be something else in another service.
+        noted = [(str(host), _norm_dest(dest))
+                 for host, dest in (meta.get("mounts") or {}).items()]
 
         for sname, conf in data["services"].items():
             sname = str(sname)
-            known = [(host, dest) for host, dest in state["mounts"].items()]
-            known += [(src, dest) for src, dest
-                      in self._compose_volumes(compose_dir, sname)
-                      if not is_mask_source(src)]
+            known = [(src, dest) for src, dest
+                     in self._compose_volumes(compose_dir, sname)
+                     if not is_mask_source(src)]
             known += self._main_mapping(compose_dir, sname)
+            known += noted
             svc = {"managed": True, "folders": {}}
             masks = []
             for vol in conf.get("volumes") or []:
@@ -2016,7 +2127,6 @@ class DockerBackend:
 
         known = [(info.get("host"), dest) for dest, info in folders.items()
                  if info.get("host")]
-        known += list(state["mounts"].items())
         known += self._main_mapping(compose_dir, service_name)
         known += [(src, dest) for src, dest
                   in self._compose_volumes(compose_dir, service_name)
@@ -2131,7 +2241,8 @@ class DockerBackend:
         """Find running containers.
 
         Returns list of dicts:
-            {id, name, service_name, compose_dir | None, warning, new_mount}
+            {id, name, service_name, compose_dir | None, project, warning,
+             new_mount}
         """
         out, err, rc = self._run(["docker", "ps", "--format", "{{.ID}}"])
         if rc != 0:
@@ -2191,6 +2302,9 @@ class DockerBackend:
                     "name": name,
                     "service_name": service_name,
                     "compose_dir": compose_dir,
+                    # the project this container belongs to — a change
+                    # made for it must not reach another one
+                    "project": labels.get(_LABEL + "project"),
                     "warning": False,
                     "new_mount": target is not None and not is_known,
                 })
@@ -2293,6 +2407,9 @@ class DockerBackend:
 
         hc = data.get("HostConfig") or {}
         mounts = data.get("Mounts") or []
+        # The compose files (and what they extend or include) may have
+        # changed since the last look
+        self._volume_cache.clear()
 
         is_isolated = hc.get("NetworkMode", "default") == "none"
         mem_bytes = hc.get("Memory") or 0
@@ -2373,19 +2490,82 @@ class DockerBackend:
         gb = config.get("ram_limit_gb") or 0
         return f"{int(gb)}G" if gb > 0 else "off"
 
-    def _target_dests(self, compose_dir, service_name, state, target, config):
+    def _dest_owners(self, compose_dir, service_name, state):
+        """What the configuration of ONE service puts at its container
+        paths: ({path: owner} of the main compose file, {path: owner} of
+        the folders Docker-Shell manages). The owner is a host folder —
+        or, for a named volume or a tmpfs, a name no folder has."""
+        main = {}
+        path = find_compose_file(compose_dir)
+        resolved = self._resolved_volumes(compose_dir, path) if path else None
+        if resolved and service_name in resolved["services"]:
+            entries = [self._model_entry(vol) for vol in
+                       resolved["services"][service_name].get("volumes") or []]
+        else:
+            entries = [self._raw_entry(compose_dir, vol) for vol in
+                       self._main_services(compose_dir).get(service_name, {})
+                       .get("volumes") or []]
+        for entry in entries:
+            if not entry:
+                continue
+            kind, source, dest, _ = entry
+            if kind != "bind":
+                main[dest] = f"({kind}) {source}".rstrip()
+            elif not is_mask_source(source):
+                main[dest] = source
+        for host, dest in self._main_mapping(compose_dir, service_name):
+            main[_norm_dest(dest)] = str(host)    # hidden there for good
+        folders = (state["services"].get(service_name) or {}).get("folders") or {}
+        managed = {dest: info["host"] for dest, info in folders.items()
+                   if info.get("host")}
+        return main, managed
+
+    def _target_dests(self, compose_dir, service_name, state, target, config,
+                      claim=False):
         """Container paths an action on the target folder has to cover —
-        every path under which the container can reach it."""
+        every path under which the container can reach it.
+
+        claim=True: the folder is going to be (re)mounted at these paths.
+        A path at which this service has ANOTHER folder (or a volume) is
+        never taken over: a new folder is refused there, and a path that
+        only the running container still shows is left out."""
         dests = self._known_dests(compose_dir, service_name, state, target)
-        dests += list(config.get("live_dests") or [])
-        if not dests:
-            dests = [config.get("new_dest") or default_new_dest(target)]
+        live = [d for d in (_norm_dest(d) for d in config.get("live_dests") or [])
+                if d not in dests]
+
+        me = os.path.realpath(str(target))
+        owners = (self._dest_owners(compose_dir, service_name, state)
+                  if claim else ())
+
+        def taken_by(dest):
+            for owner in (o.get(dest) for o in owners):
+                if owner and (not owner.startswith("/")
+                              or os.path.realpath(owner) != me):
+                    return owner
+            return None
+
+        # The configuration puts something else there by now; the mount
+        # the container still shows goes away with the restart
+        live = [d for d in live if not taken_by(d)]
+
+        new = []
+        if not dests and not live:
+            new = [_norm_dest(config.get("new_dest")
+                              or default_new_dest(target))]
         result = []
-        for dest in dests:
-            dest = _norm_dest(dest)
+        for dest in dests + live + new:
             if not dest.startswith("/"):
                 raise ValueError(tr(
                     "This container path is not absolute:\n{}").format(dest))
+            other = taken_by(dest)
+            if other:
+                raise ValueError(tr(
+                    "The container path {} of service '{}' is already in "
+                    "use:\n{}\n\nA folder cannot be mounted where "
+                    "something else is mounted. Use another container path "
+                    "for this folder (settings: \"Adding new folders\"), or "
+                    "remove the other share first.").format(
+                        dest, service_name, other))
             if dest not in result:
                 result.append(dest)
         return result
@@ -2395,9 +2575,7 @@ class DockerBackend:
         """Record the target folder's new settings in the state. Returns
         its container paths."""
         dests = self._target_dests(compose_dir, service_name, state, target,
-                                   config)
-        in_main = bool(self.resolve_container_dests(compose_dir, service_name,
-                                                    target))
+                                   config, claim=True)
         svc = state["services"].setdefault(service_name, {"folders": {}})
         svc["managed"] = True
         folders = svc.setdefault("folders", {})
@@ -2420,10 +2598,6 @@ class DockerBackend:
                 if _is_under(mask, dest):
                     rel = mask[len(dest.rstrip("/")) + 1:]
                     folders[mask] = {"host": str(target / rel), "mode": LIFT}
-        if not in_main:
-            # Not in the main compose file -> remember the container path so
-            # the folder stays resolvable even while it is masked
-            state["mounts"][str(target)] = dests[0]
         ram = self._ram_value(config)
         if ram is not None:
             svc["ram"] = ram
@@ -2564,7 +2738,7 @@ class DockerBackend:
             return True, None
         return False, tr("docker compose up failed (rc={}):\n{}").format(rc, err)
 
-    def apply_compose(self, compose_dir):
+    def apply_compose(self, compose_dir, project=None, container=None):
         """Bring the project up with the files as they are — under the
         name, env file and profiles it is running with, and only if it is
         a project Docker-Shell can address (see _check_project).
@@ -2572,8 +2746,9 @@ class DockerBackend:
         Returns (success: bool, error_message: str | None)
         """
         try:
-            return self.run_and_apply(compose_dir)
-        except (ValueError, OSError) as e:
+            return self.run_and_apply(compose_dir, project=project,
+                                      container=container)
+        except (ValueError, OSError, RestoreError) as e:
             return False, str(e)
 
     # ── Persist / remove share (main compose) ──────────────────
@@ -2683,11 +2858,26 @@ class DockerBackend:
                 ram = state["services"][service_name].get("ram")
             limits = ((svc.get("deploy") or {}).get("resources") or {}).get("limits")
             if ram == "off":
-                # (a limit the service inherits cannot be deleted here;
-                # the override switches that one off)
                 svc.pop("mem_limit", None)
                 if isinstance(limits, dict):
                     limits.pop("memory", None)
+                if "extends" in svc:
+                    # A limit the service inherits is still there without
+                    # its own entry. It is switched off HERE, in the main
+                    # file — in the override it would come back with the
+                    # next reset.
+                    with self._candidate(
+                            compose_dir, dump_compose_yaml(compose)) as probe:
+                        resolved = self._resolved_volumes(compose_dir, probe)
+                    left = ((resolved or {}).get("services") or {}).get(
+                        service_name) or {}
+                    if left.get("mem_limit") is not None:
+                        svc["mem_limit"] = RESET
+                    if ((((left.get("deploy") or {}).get("resources") or {})
+                         .get("limits") or {}).get("memory")) is not None:
+                        deploy = self._child_dict(svc, "deploy")
+                        resources = self._child_dict(deploy, "resources")
+                        self._child_dict(resources, "limits")["memory"] = RESET
             elif ram is not None:
                 inherited = self._effective_services(compose_dir).get(
                     service_name) or {}
@@ -2723,7 +2913,6 @@ class DockerBackend:
         folders = (state["services"].get(service_name) or {}).get("folders") or {}
         pairs += [(info["host"], dest) for dest, info in folders.items()
                   if info.get("host") and info["mode"] != LIFT]
-        pairs += list(state["mounts"].items())
         parents = [(Path(str(src)), _norm_dest(dest)) for src, dest in pairs
                    if src and Path(str(src)) in target.parents]
         if not parents:
@@ -2753,7 +2942,7 @@ class DockerBackend:
                     "\n".join(left)))
 
     def remove_share(self, compose_dir, service_name, target_folder,
-                     apply=True):
+                     apply=True, project=None, container=None):
         """Remove the target folder's mounts (and everything Docker-Shell
         set up below them) from BOTH the main compose file and the
         override, then apply (apply=False: the caller applies).
@@ -2770,7 +2959,8 @@ class DockerBackend:
             return self.run_and_apply(
                 compose_dir,
                 lambda: self.remove_share(compose_dir, service_name,
-                                          target_folder, apply=False))
+                                          target_folder, apply=False),
+                project=project, container=container)
 
         with self._transaction(compose_dir):
             self._check_project(compose_dir)
@@ -2838,8 +3028,6 @@ class DockerBackend:
                 for dest in [d for d in svc_state.get("folders") or {}
                              if concerns_target(d)]:
                     del svc_state["folders"][dest]
-            for host in [h for h in state["mounts"] if is_part_of_target(h)]:
-                del state["mounts"][host]
 
             self._commit(
                 compose_dir, state, main=compose if changed else None,
@@ -2941,7 +3129,8 @@ class DockerBackend:
     # ── Reset ──────────────────────────────────────────────────
 
     def reset_compose(self, compose_dir, undo_legacy_network=False,
-                      remove_unclear_override=False):
+                      remove_unclear_override=False, project=None,
+                      container=None):
         """Reset: remove Docker-Shell's override file (and with it every
         non-permanent setting) and give back an override file of the user
         that was set aside.
@@ -2980,7 +3169,10 @@ class DockerBackend:
             self._volume_cache.clear()
 
         try:
-            return self.run_and_apply(compose_dir, change)
+            return self.run_and_apply(compose_dir, change, project=project,
+                                      container=container)
+        except StaleViewError:
+            raise
         except Exception as e:
             return False, tr("Reset failed: {}").format(e)
 
@@ -3305,12 +3497,21 @@ class DockerShellApp(ctk.CTk):
             return
         self.show_config(container)
 
+    def _project(self):
+        """Compose project of the container this panel shows. Every change
+        is made for THAT project: if another one runs from the folder by
+        the time a button is pressed, the backend refuses."""
+        return (self.selected_container or {}).get("project")
+
     def _find_container(self, service_name, compose_dir):
-        """Re-resolve a container after compose up (new ID after recreate)."""
+        """Re-resolve a container after compose up (new ID after recreate)
+        — same folder, same service, same project."""
+        project = self._project()
         for ctr in self.backend.scan_containers(str(self.target_folder)):
             if (not ctr.get("warning")
                     and ctr.get("service_name") == service_name
-                    and ctr.get("compose_dir") == compose_dir):
+                    and ctr.get("compose_dir") == compose_dir
+                    and (not project or ctr.get("project") == project)):
                 return ctr
         return None
 
@@ -3700,8 +3901,10 @@ class DockerShellApp(ctk.CTk):
         override = None
         while True:
             try:
-                return self.backend.run_and_apply(compose_dir, change,
-                                                  override=override)
+                return self.backend.run_and_apply(
+                    compose_dir, change, override=override,
+                    project=self._project(),
+                    container=(self.selected_container or {}).get("id"))
             except UnclearOverrideError as e:
                 if override:
                     raise
@@ -3770,6 +3973,8 @@ class DockerShellApp(ctk.CTk):
                 return False
             success, err = result
             if not success:
+                # the containers may have been recreated on the way
+                self._refresh_container(container, compose_dir)
                 messagebox.showerror(tr("Error"), err, parent=self)
                 return False
             if reload:
@@ -3777,29 +3982,65 @@ class DockerShellApp(ctk.CTk):
                 # re-resolve and refresh the panel
                 self._reload_after_apply(container, compose_dir)
             return True
+        except StaleViewError as e:
+            self._view_was_stale(container, compose_dir, e)
+            return False
         except Exception as e:
             log.exception("Action failed")
             messagebox.showerror(
                 tr("Error"), failed_text.format(e), parent=self)
             return False
 
+    def _refresh_container(self, container, compose_dir):
+        """Show the service's current container (if there is one)."""
+        try:
+            fresh = self._find_container(container.get("service_name"),
+                                         compose_dir)
+        except Exception:
+            log.exception("Container lookup failed")
+            return
+        if fresh:
+            self.selected_container = fresh
+            self._load_status(fresh)
+
+    def _view_was_stale(self, container, compose_dir, error):
+        """The backend refused because this panel showed a container that
+        no longer exists: show the current one, then say so."""
+        self._refresh_container(container, compose_dir)
+        messagebox.showwarning(APP_TITLE, str(error), parent=self)
+
     def _confirm_result(self, compose_dir, service_name, requested):
         """The files are written and the project is up — but what counts
         is what the container can do with the folder now. Look, and say so
         if that is not what was asked for (requested: a mount mode, or None
-        for "not mounted"). Returns True if it is, or if it cannot be told.
-        """
+        for "not mounted") — or if it cannot be told. Returns True only
+        if the container shows the folder as requested."""
+        container = status = None
         try:
             container = self._find_container(service_name, compose_dir)
-            if not container:
-                return True
-            status = self.backend.get_status(
-                container["id"], self.target_folder,
-                compose_dir=compose_dir, service_name=service_name)
+            if container:
+                status = self.backend.get_status(
+                    container["id"], self.target_folder,
+                    compose_dir=compose_dir, service_name=service_name)
         except Exception:
             log.exception("Result check failed")
-            return True
-        if not status or status["mount_mode"] == requested:
+        if not status:
+            # Not found (it may have stopped right after the start) or not
+            # readable: unknown is not the same as fine
+            self.lbl_status.configure(
+                text=tr("Applied — but the container could not be read "
+                        "afterwards. Use 'Back' to reload the status."),
+                text_color="#e0a030")
+            messagebox.showwarning(
+                APP_TITLE,
+                tr("The change was applied, but the container could not be "
+                   "read afterwards (it may have stopped right after the "
+                   "start).\n\nWhether it treats this folder as requested "
+                   "is unknown. Use 'Back' to reload the list and check "
+                   "the status."),
+                parent=self)
+            return False
+        if status["mount_mode"] == requested:
             return True
         self.selected_container = container
         self._load_status(container)
@@ -3968,11 +4209,16 @@ class DockerShellApp(ctk.CTk):
 
             success, err = self.backend.reset_compose(
                 compose_dir, undo_legacy_network=undo_network,
-                remove_unclear_override=remove_unclear)
+                remove_unclear_override=remove_unclear,
+                project=container.get("project"),
+                container=container.get("id"))
             if not success:
+                self._refresh_container(container, compose_dir)
                 messagebox.showerror(tr("Error"), err, parent=self)
                 return
             self._reload_after_apply(container, compose_dir)
+        except StaleViewError as e:
+            self._view_was_stale(container, compose_dir, e)
         except Exception as e:
             log.exception("Reset failed")
             messagebox.showerror(

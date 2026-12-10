@@ -51,7 +51,8 @@ it, another project) is outside Docker-Shell's view.
 file manager trigger
   → docker inspect, docker compose config   (scan + live status, ${VARS} resolved)
   → lock the project folder                 (one Docker-Shell window at a time)
-  → look at the running project again       (name, env file, compose files)
+  → look at the running project again       (name, env file, compose files;
+                                             still the container the window shows?)
   → new override (+ new main file)          (worked out from Docker-Shell's state)
   → docker compose -f … config              (exactly these files, checked together)
   → replace the files, docker compose -f … up -d   (the same files, named again)
@@ -85,12 +86,20 @@ and if the check or the following start fails, every file is put back as
 it was and the project is started from them again. Check, start and undo
 name the same compose files on the command line, so they cannot end up
 reading different ones. A compose file that is a symlink stays a symlink
-(it is written through the link).
+(it is written through the link). The undo is checked too: should a file
+not be back as it was (a full disk, a read-only folder), the message names
+it and the project is not started again.
+
+A window acts for the project and the container it shows, nothing else.
+If another project runs from the folder by now, or the container has been
+recreated since the window read its status — by a second window, or by
+your own `docker compose up` — nothing is changed; the panel shows the
+current status and says so.
 
 After a successful change the window looks at the container once more. If
 the folder is not treated there as requested — a folder above it or a
-mount Docker-Shell does not manage decides — it tells you instead of
-closing.
+mount Docker-Shell does not manage decides — or the container cannot be
+read, it tells you instead of closing.
 
 ### Which projects can be changed
 
@@ -109,11 +118,14 @@ would not reach the project:
 - the folder holds more than one override file,
 - the env file the project was started with no longer exists (Compose
   would read the project differently without it),
-- `COMPOSE_FILE` is set for the project (environment or `.env`) and names
-  anything but the main compose file plus the override file. Docker-Shell
-  itself always names its files, but your own next `docker compose up`
-  would read only what `COMPOSE_FILE` lists — and silently start the
-  project without the override.
+- Docker does not answer the question which project runs from the folder
+  (that is not the same as "none"),
+- `COMPOSE_FILE` is set for the project (environment or `.env`). Compose
+  then reads exactly the listed files instead of looking for the compose
+  file and its override. Docker-Shell itself always names its files, but
+  your own next `docker compose up` would follow the list: without the
+  override in it the settings are silently gone, and with the override in
+  it the project no longer starts once a reset has removed that file.
 
 Good to know:
 
@@ -140,12 +152,18 @@ Good to know:
   into the compose file at another, or below a mounted parent folder.
   Every such path is changed, and the status shows the most permissive
   one.
+- Container paths are a matter of each service. A new folder is never
+  mounted at a container path where the service already has another
+  folder or a volume — pick another path (settings: *Adding new
+  folders*) or remove the other share first.
 - Safety defaults: managed containers run with your UID/GID and get log
   rotation, unless the service sets `user:` / `logging:` — itself or
   through `extends`. The UID mapping can be switched off in the settings.
 - RAM limit and network belong to the whole service, not to the folder.
   OK only sends them when you changed them in that window, so a window
-  that has been open for a while does not put old values back.
+  that has been open for a while does not put old values back. *Make
+  permanent* with "no limit" on a service that inherits a limit through
+  `extends` writes `mem_limit: !reset null` into the main compose file.
 - The network toggle and the RAM limit can also lift what the main compose
   file sets itself (a `network_mode: none`, a `networks:` list, a memory
   limit). That uses Compose's `!reset` tag and needs Docker Compose ≥ 2.24.

@@ -69,9 +69,10 @@ def offline_backend(inspect=None, containers=None, config=("{}", "", 0)):
     return b
 
 
-def labelled(project, service, config_files, env_file="", working_dir=""):
+def labelled(project, service, config_files, env_file="", working_dir="",
+             cid="c0ffee000000"):
     """Inspect data of a running compose container."""
-    return {"State": {"Running": True}, "Config": {"Labels": {
+    return {"Id": cid * 5, "State": {"Running": True}, "Config": {"Labels": {
         "com.docker.compose.project": project,
         "com.docker.compose.service": service,
         "com.docker.compose.project.config_files": config_files,
@@ -1028,7 +1029,7 @@ def test_permanent_mask_of_v13_is_resolved_and_hardened():
     # the backup of that version still knows what was mounted there
     assert b.resolve_container_dest(str(p), "app", str(p / "data")) == "/data"
     # one container path, not two: the note of v1.3 is not a second mount
-    assert b._load_state(str(p))["mounts"] == {}
+    assert "mounts" not in b._load_state(str(p))
     st = offline_backend(_inspect([_mount(TEMP, "/data")])).get_status(
         "cid", str(p / "data"), str(p), "app")
     assert st["dests"] == ["/data"] and st["mount_mode"] == "masked", st
@@ -1120,7 +1121,6 @@ def test_dollar_and_colon_in_paths_are_taken_literally():
     # ... and is read back as the real path
     state = b._load_state(str(p))
     assert state["services"]["app"]["folders"][str(odd)]["host"] == str(odd)
-    assert state["mounts"] == {str(odd): str(odd)}
     b.write_override(str(p), "app", cfg(odd, "masked"))
     assert volumes(p) == [f"{TEMP}:{p}/photos$$HOLIDAY:ro"]
     assert b.resolve_dest_any(str(p), "app", str(odd)) == str(odd)
@@ -1207,10 +1207,15 @@ def test_start_reads_the_files_that_were_checked():
     assert not ok and "COMPOSE_FILE" in err, err
     assert not [c for c in b.calls if "up" in c]
     assert files(p) == before
-    # naming exactly the two files is the same as not setting it
+    # Also when it names both files. That works only as long as the
+    # override exists — and a reset removes it: the tool would report
+    # success and plain Compose would no longer find its files.
     b = offline_backend(config=setting("compose.yaml:compose.override.yaml"))
-    b.write_override(str(p), "app", cfg(p / "data", "masked", ram=1))
-    assert files(p) == before
+    expect(ValueError, lambda: b.write_override(
+        str(p), "app", cfg(p / "data", "masked", ram=1)), "COMPOSE_FILE")
+    ok, err = b.reset_compose(str(p))
+    assert not ok and "COMPOSE_FILE" in err, err
+    assert files(p) == before and (p / "compose.override.yaml").exists()
     # a Compose too old to tell: .env is read directly
     (p / ".env").write_text("FOO=1\nexport COMPOSE_FILE='compose.yaml:other.yml'\n")
     b = offline_backend(config=lambda cmd: (
@@ -1446,6 +1451,294 @@ def test_symlinked_compose_file_stays_a_symlink():
     assert ok and os.readlink(p / "compose.override.yaml") == link, err
     assert files(p) == before
     T.ok("a compose file that is a symlink stays one (write, undo, reset)")
+
+
+# ── Third counter-review ──
+
+def test_container_paths_belong_to_one_service():
+    # Service b: data at /data-b, notes at /work. Service a gets data
+    # through the tool — at /work.
+    p = project("services:\n  a:\n    image: alpine\n  b:\n    image: alpine\n"
+                "    volumes:\n      - @P@/data:/data-b\n"
+                "      - @P@/notes:/work\n      - cache:/cache\n"
+                "volumes:\n  cache:\n", folders=("notes", "other"))
+    b = offline_backend()
+    b.write_override(str(p), "a", cfg(p / "data", "rw", new_dest="/work"))
+    # A change of data in b must not touch b's /work: that is notes there
+    b.write_override(str(p), "b", cfg(p / "data", "ro"))
+    ov = override(p)
+    assert ov["services"]["b"]["volumes"] == [f"{p}/data:/data-b:ro"], \
+        ov["services"]["b"]["volumes"]
+    assert ov["services"]["a"]["volumes"] == [f"{p}/data:/work"]
+    assert "mounts" not in ov["x-docker-shell"]      # no project-wide list
+    assert b.resolve_dest_any(str(p), "b", str(p / "data")) == "/data-b"
+    assert b.resolve_dest_any(str(p), "a", str(p / "data")) == "/work"
+    st = offline_backend(_inspect([_mount(p / "data", "/data-b", rw=False),
+                                   _mount(p / "notes", "/work")])).get_status(
+        "cid", str(p / "data"), str(p), "b")
+    assert st["dests"] == ["/data-b"] and st["mount_mode"] == "ro", st
+    assert b.parent_mount_of(str(p), "b", str(p / "data" / "x")) == "/data-b"
+
+    # A new folder is not mounted where the service has something else:
+    # another folder (main file or added through the tool), a volume
+    before = files(p)
+    for dest, owner in (("/work", f"{p}/notes"), ("/cache", "cache")):
+        expect(ValueError, lambda: b.write_override(
+            str(p), "b", cfg(p / "other", "rw", new_dest=dest)),
+            dest, "already in use", owner)
+        expect(ValueError, lambda: b.persist_to_main(
+            str(p), "b", cfg(p / "other", "rw", new_dest=dest)), dest)
+    expect(ValueError, lambda: b.write_override(
+        str(p), "a", cfg(p / "other", "ro", new_dest="/work")), f"{p}/data")
+    assert files(p) == before
+    # ... the same path is free in the service that has nothing there
+    b.write_override(str(p), "a", cfg(p / "other", "ro", new_dest="/cache"))
+    assert f"{p}/other:/cache:ro" in override(p)["services"]["a"]["volumes"]
+
+    # A path that only the (stale) container still shows for this folder,
+    # while the configuration has another folder there, is left alone
+    b.write_override(str(p), "b", cfg(p / "data", "masked",
+                                      live_dests=["/work", "/old"]))
+    assert override(p)["services"]["b"]["volumes"] == [
+        f"{TEMP}:/data-b:ro", f"{TEMP}:/old:ro"], override(p)["services"]["b"]
+
+    # The list of <= 1.3 was project-wide as well: on migration the
+    # service's own compose file is asked first
+    p = project("services:\n  a:\n    image: alpine\n  b:\n    image: alpine\n"
+                "    volumes:\n      - @P@/notes:/work\n", folders=("notes",))
+    def generated():
+        return {"user": UID_GID, "volumes": [f"{TEMP}:/work"],
+                "logging": {"driver": "json-file",
+                            "options": {"max-size": "10m", "max-file": "3"}}}
+
+    (p / "compose.override.yaml").write_text(yaml.dump({
+        "services": {"a": generated(), "b": generated()},
+        "x-docker-shell": {"mounts": {f"{p}/data": "/work"}},
+    }, sort_keys=False))
+    state = offline_backend()._load_state(str(p))
+    assert state["services"]["a"]["folders"]["/work"]["host"] == f"{p}/data"
+    assert state["services"]["b"]["folders"]["/work"]["host"] == f"{p}/notes"
+    T.ok("container paths are kept per service; a taken path is never reused")
+
+
+def test_change_is_bound_to_the_project_of_the_window():
+    p = project(SIMPLE)
+    main = f"{p}/compose.yaml"
+    one = labelled("one", "app", main, "", str(p))
+    two = labelled("two", "app", main, "", str(p))
+    b = offline_backend(containers=[one])
+    del b._up
+    mask = lambda: b.write_override(str(p), "app", cfg(p / "data", "masked"))
+    before = files(p)
+
+    def started():
+        return [c for c in b.calls if c[:2] == ["docker", "compose"]
+                and "up" in c]
+
+    # the project the window shows is the one that runs: fine
+    ok, err = b.run_and_apply(str(p), mask, project="one")
+    assert ok and started()[-1][2:4] == ["-p", "one"], (err, started())
+    ok, err = b.reset_compose(str(p), project="one")
+    assert ok and files(p) == before, err
+
+    # ... it was replaced by another project in the same folder
+    b.containers[:] = [two]
+    b.calls.clear()
+    expect(ValueError, lambda: b.run_and_apply(str(p), mask, project="one"),
+           "'one'", "two")
+    ok, err = b.reset_compose(str(p), project="one")
+    assert not ok and "'one'" in err, err
+    expect(ValueError, lambda: b.remove_share(
+        str(p), "app", str(p / "data"), project="one"), "'one'")
+    ok, err = b.apply_compose(str(p), project="one")
+    assert not ok and "'one'" in err, err
+    # ... or it is gone altogether
+    b.containers[:] = []
+    expect(ValueError, lambda: b.run_and_apply(str(p), mask, project="one"),
+           "'one'", "no project")
+    assert started() == [], "another project was started"
+    assert files(p) == before
+
+    # Docker does not answer: that is not "no project runs here" — the
+    # start would go out without a name and Compose would pick one
+    for broken in (["docker", "inspect"], ["docker", "ps"]):
+        b = offline_backend(containers=[one])
+        del b._up
+        run = b._run
+
+        def failing(cmd, _run=run, _broken=broken, **kw):
+            if cmd[:2] == _broken:
+                return "", "daemon busy", 1
+            return _run(cmd, **kw)
+
+        b._run = failing
+        for project_name in ("one", None):
+            expect(ValueError, lambda: b.run_and_apply(
+                str(p), lambda: b.write_override(
+                    str(p), "app", cfg(p / "data", "ro")),
+                project=project_name), "daemon busy")
+        assert not [c for c in b.calls if "up" in c], broken
+        assert files(p) == before
+
+    # Same project, but the container the window read has been replaced
+    # (another window changed the project, or it was restarted by hand):
+    # what the window shows describes a container that is gone
+    seen = labelled("one", "app", main, "", str(p), cid="aaaaaaaaaaaa")
+    b = offline_backend(containers=[seen])
+    del b._up
+    change = lambda: b.write_override(str(p), "app", cfg(p / "data", "ro"))
+    ok, err = b.run_and_apply(str(p), change, project="one",
+                              container="aaaaaaaaaaaa")
+    assert ok, err
+    ok, err = b.reset_compose(str(p), project="one", container="aaaaaaaaaaaa")
+    assert ok and files(p) == before, err
+    b.containers[:] = [labelled("one", "app", main, "", str(p),
+                                cid="bbbbbbbbbbbb")]
+    b.calls.clear()
+    for action in (
+            lambda: b.run_and_apply(str(p), change, project="one",
+                                    container="aaaaaaaaaaaa"),
+            lambda: b.reset_compose(str(p), project="one",
+                                    container="aaaaaaaaaaaa"),
+            lambda: b.remove_share(str(p), "app", str(p / "data"),
+                                   project="one", container="aaaaaaaaaaaa")):
+        expect(ds.StaleViewError, action, "has been replaced")
+    assert not [c for c in b.calls if "up" in c] and files(p) == before
+    ok, err = b.run_and_apply(str(p), change, project="one",
+                              container="bbbbbbbbbbbb")
+    assert ok, err
+    T.ok("a change reaches only the project the window was opened for")
+
+
+def test_incomplete_undo_is_not_reported_as_done():
+    p = project(SIMPLE)
+    limit = {"target_folder": str(p / "data"), "mount_mode": "ro",
+             "ram_limit_gb": 2}
+    original = (p / "compose.yaml").read_text()
+    write = ds._write_atomic
+    ups = []
+
+    def cannot_write_main(path, data, mode=None):
+        if broken[0] and Path(path).name == "compose.yaml":
+            raise OSError("Read-only file system")
+        return write(path, data, mode=mode)
+
+    def pretends_to_write(path, data, mode=None):
+        if broken[0] and Path(path).name == "compose.yaml":
+            return None                      # no error, nothing written
+        return write(path, data, mode=mode)
+
+    def change():
+        b.persist_to_main(str(p), "app", limit)
+        broken[0] = True                     # from here on
+
+    try:
+        for faulty in (cannot_write_main, pretends_to_write):
+            (p / "compose.yaml").write_text(original)
+            for name in ("compose.override.yaml", ds.BACKUP_NAME):
+                if (p / name).exists():
+                    (p / name).unlink()
+            broken = [False]
+            ds._write_atomic = faulty
+            b = offline_backend()
+            b._up = lambda compose_dir: ups.append(1) or (False, "start failed")
+            ups.clear()
+
+            # the start fails, and the main file cannot be put back
+            ok, err = b.run_and_apply(str(p), change)
+            assert not ok, faulty.__name__
+            assert "start failed" in err and "could NOT be put back" in err, err
+            assert str(p / "compose.yaml") in err
+            assert "was restored" not in err and "were restored" not in err, err
+            assert len(ups) == 1, "started again from half-restored files"
+            assert "2G" in (p / "compose.yaml").read_text()   # what is true
+
+            # the change itself fails after it wrote: both errors are told
+            broken[0] = False
+            (p / "compose.yaml").write_text(original)
+
+            def failing_change():
+                change()
+                raise ValueError("later step failed")
+
+            try:
+                b.run_and_apply(str(p), failing_change)
+                raise AssertionError("no error")
+            except ds.RestoreError as e:
+                assert "later step failed" in str(e), e
+                assert str(p / "compose.yaml") in str(e), e
+            assert len(ups) == 1
+    finally:
+        ds._write_atomic = write
+
+    # with a working undo nothing of this is said
+    (p / "compose.yaml").write_text(original)
+    b = offline_backend()
+    b._up = lambda compose_dir: (False, "start failed")
+    ok, err = b.run_and_apply(
+        str(p), lambda: b.persist_to_main(str(p), "app", limit))
+    assert not ok and "could NOT" not in err, err
+    assert (p / "compose.yaml").read_text() == original
+    T.ok("an undo that did not fully work is reported, nothing is restarted")
+
+
+def test_inherited_settings_are_read_at_the_time_of_the_change():
+    # base.yml (extended by the service) is edited while the window is
+    # open: the compose file itself does not change
+    p = project("services:\n  app:\n    extends:\n      file: base.yml\n"
+                "      service: base\n    volumes:\n      - @P@/data:/data\n")
+    volumes_ = [{"type": "bind", "source": f"{p}/data", "target": "/data"}]
+    inherited = {"mem_limit": "67108864"}
+
+    def config(cmd):
+        # what Compose would resolve: own keys of the file + `inherited`
+        path = cmd[cmd.index("-f") + 1]
+        own = {}
+        if path != "-":
+            own = (ds.load_compose_yaml(path).get("services") or {}).get(
+                "app") or {}
+        app = dict({"image": "alpine", "volumes": volumes_}, **inherited)
+        if own.get("mem_limit") is ds.RESET:
+            del app["mem_limit"]
+        elif "mem_limit" in own:
+            app["mem_limit"] = {"1G": str(ds.GIB)}[own["mem_limit"]]
+        return json.dumps({"services": {"app": app}}), "", 0
+
+    b = offline_backend(_inspect([_mount(p / "data", "/data")]), config=config)
+    assert b.get_status("cid", str(p / "data"), str(p), "app")   # window opens
+    assert "user" not in b._effective_services(str(p))["app"]    # as read then
+    inherited.update(user="2345:2345", logging={"driver": "journald"})
+    b.write_override(str(p), "app", {"target_folder": str(p / "data"),
+                                     "mount_mode": "masked"})
+    app = override(p)["services"]["app"]
+    assert "user" not in app and "logging" not in app, app
+    # ... and the status is not read from the earlier look either
+    st = b.get_status("cid", str(p / "data"), str(p), "app")
+    assert st["dests"] == ["/data"], st
+    inherited["volumes"] = volumes_ + [
+        {"type": "bind", "source": f"{p}/data", "target": "/more"}]
+    st = b.get_status("cid", str(p / "data"), str(p), "app")
+    assert st["dests"] == ["/data", "/more"], st
+    del inherited["volumes"]
+
+    # "No limit" made permanent: the inherited limit is switched off in
+    # the main file — in the override it would be back after a reset
+    b.persist_to_main(str(p), "app", {"target_folder": str(p / "data"),
+                                      "mount_mode": "ro", "ram_limit_gb": 0})
+    main_app = ds.load_compose_yaml(p / "compose.yaml")["services"]["app"]
+    assert main_app["mem_limit"] is ds.RESET, main_app
+    assert "mem_limit: !reset" in (p / "compose.yaml").read_text()
+    assert "mem_limit" not in override(p)["services"]["app"]
+    ok, err = b.reset_compose(str(p))
+    assert ok, err
+    assert ds.load_compose_yaml(p / "compose.yaml")["services"]["app"][
+        "mem_limit"] is ds.RESET
+    # a limit set later replaces the switch
+    b.persist_to_main(str(p), "app", {"target_folder": str(p / "data"),
+                                      "mount_mode": "ro", "ram_limit_gb": 1})
+    main_app = ds.load_compose_yaml(p / "compose.yaml")["services"]["app"]
+    assert main_app["mem_limit"] == "1G" and "deploy" not in main_app, main_app
+    T.ok("extends: read afresh for every change; 'no limit' survives a reset")
 
 
 def main():

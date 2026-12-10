@@ -1,9 +1,9 @@
 # Changelog
 
-## 1.4.0 — 2026-12-10
+## 1.4.0 — 2026-12-11
 
-Bug-fix release after a full review of code and docs, and two independent
-counter-reviews of the fixes. Update with `bash setup.sh`, then read
+Bug-fix release after a full review of code and docs, and three
+independent counter-reviews of the fixes. Update with `bash setup.sh`, then read
 "Upgrading from 1.3 or older" in the README: where the tool cannot tell
 what an older version left behind, it asks.
 
@@ -47,14 +47,22 @@ what an older version left behind, it asks.
   otherwise replace them, override included). Refused before anything is
   written: projects started with other compose files (`-f`), a second
   project running from the same folder, an env file of the running project
-  that no longer exists, and a `COMPOSE_FILE` setting that would leave the
-  override out of your own `docker compose up`.
+  that no longer exists, a project with `COMPOSE_FILE` set (a fixed file
+  list cannot follow an override that comes and goes), and a Docker that
+  does not answer the question which project runs there — that is not the
+  same as "none".
 - **A folder mounted at several container paths was hidden at one of
   them** — and reported as hidden. Every path under which the container
   reaches the folder is changed now — whether it comes from the main
   compose file, from a folder added through the tool, from a mounted
   parent folder or only shows in the running container — and the status
   shows the most permissive of them.
+- **A new folder could take over the container path of another share.**
+  With the naming preset `/mnt/{name}` two folders of the same name got
+  the same container path, and the second one silently replaced the first
+  in the container. A container path at which the service already has
+  another folder or a volume is refused now. Container paths are kept per
+  service: what is `/work` in one service says nothing about the next.
 - **Remove share could leave the access in place** when the entry in the
   main compose file used a `${VARIABLE}` for the container path or a
   relative source, or when a subfolder had a mount of its own. Entries are
@@ -66,7 +74,8 @@ what an older version left behind, it asks.
   failed, and a check that timed out counted as passed. A change is all or
   nothing now: checked first, and on any failure — including a project
   that does not start — every file is put back and the project restarted
-  from them.
+  from them. The undo itself is checked as well: if a file could not be
+  put back, the message names it and the project is not started again.
 - **Two windows on one project could overwrite each other's change** (the
   mask of the other folder was lost). Changes take a lock on the project
   folder.
@@ -98,7 +107,9 @@ what an older version left behind, it asks.
   could not switch off a limit set in the main compose file; and every OK
   re-applied the limit the window showed, so a window that had been open
   for a while put back an old limit (or none) over the one set since. The
-  limit is only sent when it was changed in that window.
+  limit is only sent when it was changed in that window. "No limit" made
+  permanent also switches off a limit the service inherits through
+  `extends` (written into the main compose file as `!reset`).
 - An override file of your own was overwritten without asking. The tool
   now asks, moves it to `.docker_shell_override_bak`, and *Reset project*
   puts it back. A file that merely looks like one of an older Docker-Shell
@@ -110,9 +121,10 @@ what an older version left behind, it asks.
   every service that shared the value through a YAML anchor.
 - `user:` and `logging:` set by the project were overridden by the safety
   defaults. What a service sets is read from the configuration Compose
-  resolves now, so settings inherited through `extends` count as well —
-  also an inherited memory limit, and an inherited profile (such a
-  service was left out of the restart).
+  resolves now — at the time of the change, not when the window opened —
+  so settings inherited through `extends` count as well: also an
+  inherited memory limit, and an inherited profile (such a service was
+  left out of the restart).
 - When the status of a container could not be read, the panel kept the
   values of the container shown before and OK applied them. The actions
   are disabled in that case now.
@@ -146,7 +158,13 @@ what an older version left behind, it asks.
   undo puts the link back as it was.
 - After a change the window looks at the container again. If the folder
   is not treated as requested there (a folder above it or a mount the
-  tool does not manage decides), it says so instead of closing.
+  tool does not manage decides), or the container cannot be read, it says
+  so instead of closing.
+- **A window acts only for the project and the container it shows.** If
+  another project runs from the folder by now, or the container has been
+  recreated since its status was read (another window, a restart by
+  hand), nothing is changed: the panel shows the current status and says
+  so.
 - Masks created by 1.3 or older are writable. Opening such a project
   offers to make them read-only; that also notes in the main compose file
   which folder a permanent mask hides.
