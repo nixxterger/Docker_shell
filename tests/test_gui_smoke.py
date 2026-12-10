@@ -25,7 +25,14 @@ class FakeBackend:
         self.kind = "current"         # what override_kind reports
         self.legacy_network = []      # services legacy_network_services reports
         self.writable = {}            # what find_writable_masks reports
+        self.stuck = False            # the container ignores a change (a
+                                      # mount the tool does not manage)
         self.ds = None
+
+    def _becomes(self, mode):
+        """The container shows the folder the way it was asked for."""
+        if self.status is not None and not self.stuck:
+            self.status = dict(self.status, mount_mode=mode)
 
     def override_backup_path(self, compose_dir):
         return Path(compose_dir) / ".docker_shell_override_bak"
@@ -74,12 +81,15 @@ class FakeBackend:
 
     def write_override(self, compose_dir, service_name, config):
         self.calls.append(("write_override", service_name, dict(config)))
+        self._becomes(config["mount_mode"])
 
     def persist_to_main(self, compose_dir, service_name, config):
         self.calls.append(("persist_to_main", service_name, dict(config)))
+        self._becomes(config["mount_mode"])
 
     def remove_share(self, compose_dir, service_name, folder, apply=True):
         self.calls.append(("remove_share", service_name, folder, apply))
+        self._becomes(None)
         return True, None
 
     def reset_compose(self, compose_dir, undo_legacy_network=False,
@@ -118,7 +128,7 @@ def main():
     backend = FakeBackend()
     backend.ds = ds
     ds.DockerBackend = lambda: backend
-    asked, errors = [], []
+    asked, errors, warnings = [], [], []
     answers = {"yesno": True, "yesnocancel": True}
 
     def ask(kind):
@@ -130,6 +140,7 @@ def main():
     ds.messagebox.askyesno = ask("yesno")
     ds.messagebox.askyesnocancel = ask("yesnocancel")
     ds.messagebox.showerror = lambda *a, **k: errors.append(a)
+    ds.messagebox.showwarning = lambda *a, **k: warnings.append(a)
 
     folder = Path(SANDBOX) / "folder"
     folder.mkdir()
@@ -163,22 +174,31 @@ def main():
         assert app.toggle_ram.get() and app.toggle_network.get()
         assert state(app.btn_ram_plus) == "normal"      # limit active -> usable
         assert state(app.btn_remove) == "normal"
+        assert app.lbl_ram_value.cget("text") == "512 MB"   # not rounded up
         config = app._collect_config()
-        assert config["ram_limit_bytes"] == 512 * mib   # not rounded up to 1 GB
-        assert "enable_network" not in config           # switch untouched
-        T.ok("status line, exact RAM limit, untouched network switch")
+        # RAM and network belong to the whole service. What this window
+        # did not touch is not sent: another window may have changed it.
+        assert "ram_limit_gb" not in config and "ram_limit_bytes" not in config
+        assert "enable_network" not in config
+        app._on_apply()
+        sent = backend.calls[0][2]
+        assert sorted(sent) == ["mount_mode", "target_folder"], sent
+        T.ok("status line, exact RAM limit; untouched RAM and network not sent")
 
+        quits.clear()
+        show(status("rw", memory_bytes=512 * mib, memory_gb=1))
         app._ram_increase()
         assert app.lbl_ram_value.cget("text") == "1 GB"
         config = app._collect_config()
         assert config["ram_limit_gb"] == 1 and config["ram_limit_bytes"] is None
         app._set_ram_stepper(1, exact_bytes=int(1.5 * gib))
         assert app.lbl_ram_value.cget("text") == "1.5 GB"
+        assert app._collect_config()["ram_limit_bytes"] == int(1.5 * gib)
         app._ram_decrease()
         assert app.lbl_ram_value.cget("text") == "1 GB"
         app.toggle_network.deselect()
         assert app._collect_config()["enable_network"] is False
-        T.ok("RAM stepper snaps to whole GB, flipped network switch is sent")
+        T.ok("RAM stepper snaps to whole GB; changed RAM and network are sent")
 
         # ── OK: one override write, then compose up, then close ──
         app._on_apply()
@@ -186,8 +206,21 @@ def main():
         assert names == ["write_override", "apply"], names
         sent = backend.calls[0][2]
         assert sent["mount_mode"] == "rw" and sent["enable_network"] is False
+        assert sent["ram_limit_gb"] == 1
         assert quits == [True]
         T.ok("OK applies folder, RAM and network in one go")
+
+        # switching the limit off is a change as well; a limit above the
+        # stepper's range is kept to the byte
+        show(status("rw", memory_bytes=2 * gib, memory_gb=2))
+        app.toggle_ram.deselect()
+        config = app._collect_config()
+        assert config["ram_limit_gb"] == 0 and config["ram_limit_bytes"] is None
+        show(status("rw", memory_bytes=100 * gib, memory_gb=100))
+        assert "ram_limit_gb" not in app._collect_config()
+        app.dropdown_mount.set("Read-Only")
+        assert "ram_limit_gb" not in app._collect_config()
+        T.ok("RAM limit: switching off is sent, an unusual value is left alone")
 
         # ── folder inside a parent mount: no share of its own ──
         show(status("ro", inherited=True, has_parent_mount=True))
@@ -308,6 +341,25 @@ def main():
         errors.clear()
         T.ok("a failed change is reported, the window stays open")
 
+        # ── applied, but the container does not do what was asked ──
+        show(status("rw"))
+        quits.clear()
+        backend.stuck = True
+        app.dropdown_mount.set("Hidden (masked)")
+        app._on_apply()
+        assert [c[0] for c in backend.calls] == ["write_override", "apply"]
+        assert len(warnings) == 1, warnings
+        assert "Requested: Hidden (masked)" in warnings[0][1]
+        assert "In the container: Read-Write" in warnings[0][1]
+        assert quits == [], "closed although the folder is still open"
+        assert "Read-Write" in app.lbl_status.cget("text")
+        warnings.clear()
+        app._on_remove()
+        assert len(warnings) == 1 and "Requested: Not mounted" in warnings[0][1]
+        backend.stuck = False
+        warnings.clear()
+        T.ok("a result that differs from the request is shown, window stays open")
+
         # ── status cannot be read: nothing may be applied ──
         show(None)
         assert all(state(btn) == "disabled" for btn in (
@@ -331,7 +383,7 @@ def main():
         assert ds.CONFIG_FILE.exists()
         T.ok("settings dialog opens and saves (incl. run-as-user option)")
 
-        assert errors == [], errors
+        assert errors == [] and warnings == [], (errors, warnings)
         print(f"\nALL {T.passed} GUI TESTS PASSED")
         return 0
     finally:

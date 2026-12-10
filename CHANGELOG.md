@@ -2,8 +2,8 @@
 
 ## 1.4.0 — 2026-12-10
 
-Bug-fix release after a full review of code and docs, and an independent
-counter-review of the fixes. Update with `bash setup.sh`, then read
+Bug-fix release after a full review of code and docs, and two independent
+counter-reviews of the fixes. Update with `bash setup.sh`, then read
 "Upgrading from 1.3 or older" in the README: where the tool cannot tell
 what an older version left behind, it asks.
 
@@ -40,13 +40,21 @@ what an older version left behind, it asks.
   with a bare `docker compose up -d`: a project started under another name
   (`-p`) got a second set of containers, an `--env-file` was dropped, and
   running services of a profile never received the change. Project name,
-  env file and profiles are taken from the running containers now.
-  Projects started with other compose files (`-f`) are refused before
-  anything is written.
+  env file and profiles are taken from the running containers now — looked
+  at afresh for every change, not remembered from when the window opened —
+  and every call names the compose files itself, so the files that are
+  checked are the files that are started (a `COMPOSE_FILE` variable would
+  otherwise replace them, override included). Refused before anything is
+  written: projects started with other compose files (`-f`), a second
+  project running from the same folder, an env file of the running project
+  that no longer exists, and a `COMPOSE_FILE` setting that would leave the
+  override out of your own `docker compose up`.
 - **A folder mounted at several container paths was hidden at one of
   them** — and reported as hidden. Every path under which the container
-  reaches the folder is changed now (also the one through a mounted parent
-  folder), and the status shows the most permissive of them.
+  reaches the folder is changed now — whether it comes from the main
+  compose file, from a folder added through the tool, from a mounted
+  parent folder or only shows in the running container — and the status
+  shows the most permissive of them.
 - **Remove share could leave the access in place** when the entry in the
   main compose file used a `${VARIABLE}` for the container path or a
   relative source, or when a subfolder had a mount of its own. Entries are
@@ -86,8 +94,11 @@ what an older version left behind, it asks.
   button is disabled there now and says why.
 - **RAM limit:** a `mem_limit` in the main compose file clashed with the
   limit written by the tool; a limit that is not a whole number of GB
-  (e.g. 512 MB) was raised to 1 GB by merely pressing OK; and "no limit"
-  could not switch off a limit set in the main compose file.
+  (e.g. 512 MB) was raised to 1 GB by merely pressing OK; "no limit"
+  could not switch off a limit set in the main compose file; and every OK
+  re-applied the limit the window showed, so a window that had been open
+  for a while put back an old limit (or none) over the one set since. The
+  limit is only sent when it was changed in that window.
 - An override file of your own was overwritten without asking. The tool
   now asks, moves it to `.docker_shell_override_bak`, and *Reset project*
   puts it back. A file that merely looks like one of an older Docker-Shell
@@ -97,8 +108,11 @@ what an older version left behind, it asks.
   *Make permanent* with "Main folder only").
 - Changing the RAM limit of one service through *Make permanent* changed
   every service that shared the value through a YAML anchor.
-- `user:` and `logging:` set by the project itself were overridden by the
-  safety defaults.
+- `user:` and `logging:` set by the project were overridden by the safety
+  defaults. What a service sets is read from the configuration Compose
+  resolves now, so settings inherited through `extends` count as well —
+  also an inherited memory limit, and an inherited profile (such a
+  service was left out of the restart).
 - When the status of a container could not be read, the panel kept the
   values of the container shown before and OK applied them. The actions
   are disabled in that case now.
@@ -127,7 +141,12 @@ what an older version left behind, it asks.
   `.docker_shell_compose_bak` made by an older version keeps that role.
 - Every change is checked by `docker compose config` — the new main file
   and the new override together, as they will be active — before a file
-  is replaced, and compose files are written atomically.
+  is replaced, and compose files are written atomically. A compose file
+  that is a symlink stays one: it is written through the link, and an
+  undo puts the link back as it was.
+- After a change the window looks at the container again. If the folder
+  is not treated as requested there (a folder above it or a mount the
+  tool does not manage decides), it says so instead of closing.
 - Masks created by 1.3 or older are writable. Opening such a project
   offers to make them read-only; that also notes in the main compose file
   which folder a permanent mask hides.
@@ -145,7 +164,9 @@ what an older version left behind, it asks.
   real containers (`tests/test_gui_docker.py`), and an extended E2E suite
   that checks the results inside the containers. CI runs all four on
   Python 3.9 and 3.12. The Docker suites use a project name that is new
-  on every run and remove only their own containers and volumes.
+  on every run, pass it explicitly (`-p`, so a `COMPOSE_PROJECT_NAME` of
+  the calling shell cannot redirect them) and remove only their own
+  containers and volumes.
 - `lang/TEMPLATE.yml.example` lists every UI string (checked by a test).
 
 ## 1.3.0 — 2026-07-12

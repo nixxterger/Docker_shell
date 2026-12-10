@@ -51,10 +51,12 @@ it, another project) is outside Docker-Shell's view.
 file manager trigger
   → docker inspect, docker compose config   (scan + live status, ${VARS} resolved)
   → lock the project folder                 (one Docker-Shell window at a time)
+  → look at the running project again       (name, env file, compose files)
   → new override (+ new main file)          (worked out from Docker-Shell's state)
-  → docker compose config                   (exactly these files, checked together)
-  → replace the files, docker compose up -d
+  → docker compose -f … config              (exactly these files, checked together)
+  → replace the files, docker compose -f … up -d   (the same files, named again)
   → on any failure: previous files back, docker compose up -d again
+  → look at the container: is the folder treated as requested?
 ```
 
 Everything Docker-Shell sets lives in the **override file** of the project,
@@ -80,19 +82,38 @@ such edit is kept next to it as `.docker_shell_compose_orig`.
 A change is all or nothing: Compose checks the new files as the
 configuration that will really be active before any of them is replaced,
 and if the check or the following start fails, every file is put back as
-it was and the project is started from them again.
+it was and the project is started from them again. Check, start and undo
+name the same compose files on the command line, so they cannot end up
+reading different ones. A compose file that is a symlink stays a symlink
+(it is written through the link).
+
+After a successful change the window looks at the container once more. If
+the folder is not treated there as requested — a folder above it or a
+mount Docker-Shell does not manage decides — it tells you instead of
+closing.
 
 ### Which projects can be changed
 
 Docker-Shell works on projects that run from the **default compose file of
 their folder** (plus its override file). It addresses the project the way
 it is running — project name (`-p`), `--env-file` and the profiles of the
-running services are taken from the containers' labels.
+running services are taken from the containers' labels, afresh for every
+change.
 
 It refuses, with a message and before anything is written, when its files
-would not reach the project: the containers were started with other
-compose files (`-f some-other.yml`), more than one Compose project runs
-from the same folder, or the folder holds more than one override file.
+would not reach the project:
+
+- the containers were started with other compose files
+  (`-f some-other.yml`),
+- more than one Compose project runs from the same folder,
+- the folder holds more than one override file,
+- the env file the project was started with no longer exists (Compose
+  would read the project differently without it),
+- `COMPOSE_FILE` is set for the project (environment or `.env`) and names
+  anything but the main compose file plus the override file. Docker-Shell
+  itself always names its files, but your own next `docker compose up`
+  would read only what `COMPOSE_FILE` lists — and silently start the
+  project without the override.
 
 Good to know:
 
@@ -114,9 +135,17 @@ Good to know:
 - *Unmask* also shows subfolders that the main compose file hides (after
   *Make permanent*). That part lives in the override: a reset returns to
   what the main file says.
+- A folder can reach a container at more than one path: mounted twice in
+  the main compose file, added through the tool at one path and written
+  into the compose file at another, or below a mounted parent folder.
+  Every such path is changed, and the status shows the most permissive
+  one.
 - Safety defaults: managed containers run with your UID/GID and get log
-  rotation, unless the service sets `user:` / `logging:` itself. The UID
-  mapping can be switched off in the settings.
+  rotation, unless the service sets `user:` / `logging:` — itself or
+  through `extends`. The UID mapping can be switched off in the settings.
+- RAM limit and network belong to the whole service, not to the folder.
+  OK only sends them when you changed them in that window, so a window
+  that has been open for a while does not put old values back.
 - The network toggle and the RAM limit can also lift what the main compose
   file sets itself (a `network_mode: none`, a `networks:` list, a memory
   limit). That uses Compose's `!reset` tag and needs Docker Compose ≥ 2.24.
@@ -239,7 +268,8 @@ customtkinter and a display, and skip themselves otherwise; after
 `setup.sh` the app's own interpreter has everything:
 `~/.local/share/docker-shell/venv/bin/python tests/test_gui_smoke.py`.
 The Docker suites create their projects under a name that is new on every
-run (`dstest-…`) and remove only those.
+run (`dstest-…`), pass that name explicitly (`-p`) and remove only those;
+`COMPOSE_*` variables of your shell are ignored.
 
 ⚠️ Hobby project maintained by one person. Use at your own risk (backups included by design).
 

@@ -17,7 +17,8 @@ from pathlib import Path
 
 import yaml
 
-from _common import Counter, cleanup, load_app, project_dir, sh, skip
+from _common import (Counter, cleanup, compose, load_app, project_dir,
+                     remove_project, sh, skip)
 
 ds = load_app()
 T = Counter()
@@ -93,10 +94,46 @@ def fresh():
     up()
 
 
-def files():
+def files(directory=None):
     """Every file in the project directory with its content."""
-    return {f.name: f.read_bytes() for f in sorted(proj.iterdir())
+    return {f.name: f.read_bytes() for f in sorted((directory or proj).iterdir())
             if f.is_file()}
+
+
+SLEEPER = ("    image: alpine:latest\n    command: sleep 3600\n"
+           "    stop_signal: SIGKILL\n")
+
+
+def side_project(kind, text, *options):
+    """A second project in a folder of its own, under its own name (and
+    with the options it is started with, e.g. a profile). Returns the
+    folder, its shared folder and the compose command line."""
+    side = project_dir(kind)
+    shared = side / "shared"
+    shared.mkdir(parents=True)
+    (shared / "s.txt").write_text("shared-content")
+    (side / "compose.yaml").write_text(text.replace("@S@", str(side)))
+    start = ["docker", "compose", "-p", side.name, *options]
+    SIDE.append((start, side))
+    return side, shared, start
+
+
+def side_ctr(side, shared, service="app"):
+    found = [c for c in b.scan_containers(str(shared))
+             if c["compose_dir"] == str(side) and c["service_name"] == service]
+    assert found, f"{service} of {side.name} is not running"
+    return found[0]
+
+
+def refused(action, *needles):
+    """The action must be refused with a ValueError naming the needles."""
+    try:
+        action()
+    except ValueError as e:
+        for needle in needles:
+            assert needle in str(e), f"{needle!r} missing in: {e}"
+        return
+    raise AssertionError("was not refused")
 
 
 def get_ctr(folder, service="testsvc"):
@@ -618,6 +655,22 @@ def s_project_as_started():
     assert projects() == {name}, projects()
     T.ok("reset of such a project brings every service back")
 
+    # The env file the project was started with is gone: without it
+    # ${SIDE_DIR} is empty and Compose would read another project
+    (side / "alt.env").rename(side / "alt.env.away")
+    before = files(side)
+    try:
+        refused(lambda: b.run_and_apply(
+            str(side), lambda: b.write_override(str(side), "main", {
+                "target_folder": str(shared), "mount_mode": "masked"})),
+            "no longer exists", str(side / "alt.env"))
+        assert files(side) == before
+        assert exec_in(ctr("main"), ["cat", "/shared/s.txt"]) == (
+            0, "shared-content")
+    finally:
+        (side / "alt.env.away").rename(side / "alt.env")
+    T.ok("a missing env file of the running project stops the change")
+
 
 def s_two_mount_points():
     fresh()
@@ -805,6 +858,219 @@ def s_literal_paths():
     T.ok("folder names with ':' work through the long volume syntax")
 
 
+# ── Second counter-review ────────────────────────────────────────
+
+def s_same_files_for_check_and_start():
+    side, shared, start = side_project(
+        "cf", "services:\n  app:\n" + SLEEPER
+        + "    volumes:\n      - @S@/shared:/shared\n")
+    assert sh(start + ["up", "-d"], cwd=side).returncode == 0
+    hide = {"target_folder": str(shared), "mount_mode": "masked",
+            "ram_limit_gb": 1}
+
+    def change(backend=b):
+        return backend.run_and_apply(
+            str(side), lambda: backend.write_override(str(side), "app", hide))
+
+    # COMPOSE_FILE names the main file only: a plain `docker compose up`
+    # by the user would start the project without the override
+    (side / ".env").write_text("COMPOSE_FILE=compose.yaml\n")
+    before = files(side)
+    refused(change, "COMPOSE_FILE", str(side / "compose.yaml"))
+    assert files(side) == before
+    assert exec_in(side_ctr(side, shared), ["cat", "/shared/s.txt"])[0] == 0
+    T.ok("COMPOSE_FILE that leaves the override out: refused, nothing written")
+
+    # Even without that refusal the start reads what was checked: every
+    # call names its files, COMPOSE_FILE has no say
+    blind = ds.DockerBackend()
+    blind._compose_file_setting = lambda compose_dir, info: None
+    okup, err = change(blind)
+    assert okup, err
+    ctr = side_ctr(side, shared)
+    assert exec_in(ctr, ["ls", "-A", "/shared"]) == (0, "")
+    assert inspect(ctr, "{{.HostConfig.Memory}}") == str(ds.GIB)
+    okup, err = blind.reset_compose(str(side))
+    assert okup, err
+    ctr = side_ctr(side, shared)
+    assert exec_in(ctr, ["cat", "/shared/s.txt"]) == (0, "shared-content")
+    assert inspect(ctr, "{{.HostConfig.Memory}}") == "0"
+    T.ok("the started configuration is the checked one despite COMPOSE_FILE")
+
+    # Naming exactly the two files is the same as not setting it — and
+    # then the user's own `docker compose up` keeps the settings as well
+    (side / ".env").write_text(
+        "COMPOSE_FILE=compose.yaml:compose.override.yaml\n")
+    okup, err = change()
+    assert okup, err
+    ctr = side_ctr(side, shared)
+    assert sh(start + ["up", "-d"], cwd=side).returncode == 0
+    again = side_ctr(side, shared)
+    assert again["id"] == ctr["id"], "the user's own `up` changed the container"
+    assert exec_in(again, ["ls", "-A", "/shared"]) == (0, "")
+    (side / ".env").unlink()
+    T.ok("COMPOSE_FILE that names main file and override: works both ways")
+
+
+def s_project_changes_while_window_is_open():
+    side, shared, start = side_project(
+        "twin", "services:\n  app:\n" + SLEEPER
+        + "    volumes:\n      - @S@/shared:/shared\n")
+    assert sh(start + ["up", "-d"], cwd=side).returncode == 0
+    window = ds.DockerBackend()
+    assert window._project_info(str(side))["names"] == [side.name]
+
+    # ... and then a second project is started from the same folder
+    twin = ["docker", "compose", "-p", side.name + "-twin"]
+    SIDE.append((twin, side))
+    assert sh(twin + ["up", "-d"], cwd=side).returncode == 0
+    before = files(side)
+    refused(lambda: window.run_and_apply(
+        str(side), lambda: window.write_override(str(side), "app", {
+            "target_folder": str(shared), "mount_mode": "masked"})),
+        side.name, side.name + "-twin")
+    okup, err = window.apply_compose(str(side))
+    assert not okup and side.name + "-twin" in err, err
+    assert files(side) == before
+    sh(twin + ["down", "-v", "-t", "1"], cwd=side)
+    okup, err = window.run_and_apply(
+        str(side), lambda: window.write_override(str(side), "app", {
+            "target_folder": str(shared), "mount_mode": "masked"}))
+    assert okup, err
+    assert exec_in(side_ctr(side, shared), ["ls", "-A", "/shared"]) == (0, "")
+    T.ok("a second project that appears after the window opened is noticed")
+
+
+def s_paths_from_main_file_and_state():
+    fresh()
+    apply(neu, "rw", new_dest="/mnt/new")        # added by the tool ...
+    (proj / "compose.yaml").write_text(ORIG.replace(
+        f"      - {docs}:/documents\n",
+        f"      - {docs}:/documents\n      - {neu}:/inmain\n"))
+    up()                                         # ... and later by hand
+    ctr = get_ctr(neu)
+    st = status(neu, ctr)
+    assert st["dests"] == ["/inmain", "/mnt/new"] and st["mount_points"] == 2, st
+    for path in ("/inmain", "/mnt/new"):
+        assert exec_in(ctr, ["cat", f"{path}/new.txt"]) == (0, "new-content")
+
+    ctr = apply(neu, "masked")
+    for path in ("/inmain", "/mnt/new"):
+        assert exec_in(ctr, ["ls", "-A", path]) == (0, ""), \
+            f"the folder is still visible at {path}"
+    assert status(neu, ctr)["mount_mode"] == "masked"
+
+    ctr = apply(neu, "ro")
+    for path in ("/inmain", "/mnt/new"):
+        assert exec_in(ctr, ["cat", f"{path}/new.txt"]) == (0, "new-content")
+        assert exec_in(ctr, ["touch", f"{path}/x"])[0] != 0, path
+    T.ok("paths from the main file and from the tool's own state: both covered")
+
+
+def s_inherited_settings():
+    # user, logging, profile and memory limit come from another file
+    side, shared, start = side_project(
+        "ext", "services:\n  app:\n    extends:\n      file: base.yml\n"
+        "      service: base\n    volumes:\n      - @S@/shared:/shared\n"
+        "  plain:\n" + SLEEPER, "--profile", "debug")
+    (side / "base.yml").write_text(
+        "services:\n  base:\n" + SLEEPER + '    user: "2345:2345"\n'
+        "    logging:\n      driver: local\n    profiles: [debug]\n"
+        "    mem_limit: 64m\n")
+    assert sh(start + ["up", "-d"], cwd=side).returncode == 0
+
+    def facts(ctr):
+        return (exec_in(ctr, ["id", "-u"])[1],
+                inspect(ctr, "{{.HostConfig.LogConfig.Type}}"),
+                inspect(ctr, "{{.HostConfig.Memory}}"))
+
+    ctr = side_ctr(side, shared)
+    assert facts(ctr) == ("2345", "local", str(64 * ds.MIB)), facts(ctr)
+
+    def change(config):
+        okup, err = b.run_and_apply(
+            str(side), lambda: b.write_override(str(side), "app", config))
+        assert okup, err
+        return side_ctr(side, shared)
+
+    # A folder action that says nothing about RAM
+    new = change({"target_folder": str(shared), "mount_mode": "ro"})
+    assert new["id"] != ctr["id"], \
+        "the service of the inherited profile was not restarted"
+    assert b.get_status(new["id"], str(shared), str(side), "app")[
+        "mount_mode"] == "ro"
+    assert facts(new) == ("2345", "local", str(64 * ds.MIB)), facts(new)
+    T.ok("extends: inherited user, logging, profile and memory limit are kept")
+
+    ctr = change({"target_folder": str(shared), "mount_mode": "ro",
+                  "ram_limit_gb": 1})
+    assert facts(ctr) == ("2345", "local", str(ds.GIB)), facts(ctr)
+    okup, err = b.run_and_apply(
+        str(side), lambda: b.persist_to_main(str(side), "app", {
+            "target_folder": str(shared), "mount_mode": "ro"}))
+    assert okup, err
+    assert ds.load_compose_yaml(side / "compose.yaml")["services"]["app"][
+        "mem_limit"] == "1G"
+    okup, err = b.reset_compose(str(side))
+    assert okup, err
+    ctr = side_ctr(side, shared)
+    assert facts(ctr) == ("2345", "local", str(ds.GIB)), facts(ctr)
+    T.ok("extends: a new memory limit replaces the inherited one, also for good")
+
+
+def s_untouched_ram_is_kept():
+    fresh()
+    apply(data, "rw", ram=2)
+    # A second window, opened earlier, changes another folder. It did not
+    # touch its RAM control, so it says nothing about RAM.
+    window = ds.DockerBackend()
+    okup, err = window.run_and_apply(
+        str(proj), lambda: window.write_override(str(proj), "testsvc", {
+            "target_folder": str(docs), "mount_mode": "masked"}))
+    assert okup, err
+    ctr = get_ctr(data)
+    assert exec_in(ctr, ["ls", "-A", "/documents"]) == (0, "")
+    assert status(data, ctr)["memory_bytes"] == 2 * ds.GIB, \
+        "the other window reset the RAM limit"
+    T.ok("a window that did not touch the RAM limit leaves it alone")
+
+
+def s_symlinked_compose_file():
+    side, shared, start = side_project(
+        "link", "services:\n  app:\n" + SLEEPER
+        + "    volumes:\n      - @S@/shared:/shared\n")
+    stacks = side / "stacks"
+    stacks.mkdir()
+    (side / "compose.yaml").rename(stacks / "stack.yaml")
+    (side / "compose.yaml").symlink_to("stacks/stack.yaml")
+    assert sh(start + ["up", "-d"], cwd=side).returncode == 0
+
+    def permanent(folder, mode):
+        return b.run_and_apply(
+            str(side), lambda: b.persist_to_main(str(side), "app", {
+                "target_folder": str(folder), "mount_mode": mode}))
+
+    okup, err = permanent(shared, "ro")
+    assert okup, err
+    assert os.readlink(side / "compose.yaml") == "stacks/stack.yaml"
+    assert f"{shared}:/shared:ro" in (stacks / "stack.yaml").read_text()
+    ctr = side_ctr(side, shared)
+    assert exec_in(ctr, ["touch", "/shared/x"])[0] != 0
+
+    # a start that fails (mask below a read-only mount, folder missing)
+    before, target = files(side), (stacks / "stack.yaml").read_bytes()
+    okup, err = permanent(shared / "ghost", "masked")
+    assert not okup and "previous configuration was restored" in err, err
+    assert (side / "compose.yaml").is_symlink(), \
+        "the link was replaced by a regular file"
+    assert os.readlink(side / "compose.yaml") == "stacks/stack.yaml"
+    assert files(side) == before
+    assert (stacks / "stack.yaml").read_bytes() == target
+    assert exec_in(side_ctr(side, shared), ["cat", "/shared/s.txt"]) == (
+        0, "shared-content")
+    T.ok("a compose file that is a symlink stays one, also after an undo")
+
+
 def main():
     if shutil.which("docker") is None or sh(["docker", "ps", "-q"]).returncode != 0:
         return skip("docker not available")
@@ -813,7 +1079,7 @@ def main():
     make_tree()
     (proj / "compose.yaml").write_text(ORIG)
     try:
-        r = sh(["docker", "compose", "up", "-d"], cwd=proj)
+        r = compose(proj, "up", "-d")
         assert r.returncode == 0, r.stderr
 
         for scenario in (s_resolution, s_modes, s_other_folders_and_services,
@@ -827,7 +1093,12 @@ def main():
                          s_remove_share_resolved,
                          s_failed_start_is_rolled_back,
                          s_legacy_permanent_mask,
-                         s_unmask_permanent_main_only, s_literal_paths):
+                         s_unmask_permanent_main_only, s_literal_paths,
+                         s_same_files_for_check_and_start,
+                         s_project_changes_while_window_is_open,
+                         s_paths_from_main_file_and_state,
+                         s_inherited_settings, s_untouched_ram_is_kept,
+                         s_symlinked_compose_file):
             scenario()
 
         assert os.listdir(ds.TEMP_LEER) == [], "sacrificial folder not empty"
@@ -835,10 +1106,14 @@ def main():
         return 0
 
     finally:
-        # Only this run's projects: their names are unique (see project_dir)
-        sh(["docker", "compose", "down", "-v", "-t", "1"], cwd=proj)
+        # Only this run's projects: their names are unique (see
+        # project_dir) and given explicitly, never left to the directory
+        # or the environment
+        compose(proj, "down", "-v", "-t", "1")
+        remove_project(proj.name)
         for start, side in SIDE:
             sh(start + ["down", "-v", "-t", "1"], cwd=side)
+            remove_project(start[start.index("-p") + 1])
         cleanup()
 
 

@@ -18,6 +18,10 @@ REPO = Path(__file__).resolve().parent.parent
 SANDBOX = tempfile.mkdtemp(prefix="docker_shell_test_")
 os.environ["XDG_DATA_HOME"] = str(Path(SANDBOX) / "xdg_data")
 os.environ["XDG_CONFIG_HOME"] = str(Path(SANDBOX) / "xdg_config")
+# COMPOSE_PROJECT_NAME, COMPOSE_FILE & co. of the calling shell would take
+# precedence over the test projects' own files and names
+for _var in [v for v in os.environ if v.startswith("COMPOSE_")]:
+    del os.environ[_var]
 # Keep UI strings English regardless of the machine's locale
 for _var in ("LC_ALL", "LC_MESSAGES"):
     os.environ.pop(_var, None)
@@ -49,11 +53,33 @@ def sh(cmd, cwd=None):
 def project_dir(kind):
     """Directory for a throwaway compose project (not created yet).
 
-    Compose derives the project name from the directory name, so the name
-    is different on every run: a test run can never recreate or remove
+    The directory name is different on every run and doubles as the
+    project name (see compose()): a test run can never recreate or remove
     (`down -v`!) the containers and volumes of another run — or of a real
     project that happens to be called "proj"."""
     return Path(SANDBOX) / f"dstest-{kind}-{uuid.uuid4().hex[:10]}"
+
+
+def compose(project, *args):
+    """Run `docker compose` for a test project, under its own name. The
+    name is given explicitly: derived from the directory it could be
+    overridden by a COMPOSE_PROJECT_NAME from the environment or a .env."""
+    return sh(["docker", "compose", "-p", Path(project).name, *args],
+              cwd=project)
+
+
+def remove_project(name):
+    """Remove whatever a test project left behind — by its name, which is
+    unique to this run. Works without its compose files, e.g. after a test
+    failed half-way and they can no longer be read."""
+    label = f"label=com.docker.compose.project={name}"
+    ids = sh(["docker", "ps", "-aq", "--filter", label]).stdout.split()
+    if ids:
+        sh(["docker", "rm", "-f", "-v"] + ids)
+    for kind in ("network", "volume"):
+        ids = sh(["docker", kind, "ls", "-q", "--filter", label]).stdout.split()
+        if ids:
+            sh(["docker", kind, "rm"] + ids)
 
 
 def cleanup():

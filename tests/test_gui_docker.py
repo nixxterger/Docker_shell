@@ -13,7 +13,8 @@ Headless:  xvfb-run -a python3 tests/test_gui_docker.py
 import shutil
 import sys
 
-from _common import Counter, cleanup, project_dir, sh, skip
+from _common import (Counter, cleanup, compose, project_dir,
+                     remove_project, sh, skip)
 
 T = Counter()
 
@@ -33,12 +34,13 @@ def main():
 
     from _common import load_app
     ds = load_app(stub_gui=False)
-    errors, asked = [], []
+    errors, asked, warnings = [], [], []
     answers = {"yesnocancel": True}
     ds.messagebox.askyesno = lambda *a, **k: asked.append(a) or True
     ds.messagebox.askyesnocancel = (
         lambda *a, **k: asked.append(a) or answers["yesnocancel"])
     ds.messagebox.showerror = lambda *a, **k: errors.append(a)
+    ds.messagebox.showwarning = lambda *a, **k: warnings.append(a)
 
     for d in (docs, code / "sub"):
         d.mkdir(parents=True)
@@ -68,12 +70,17 @@ def main():
         return app
 
     def exec_in(cmd):
-        cid = sh(["docker", "compose", "ps", "-q", "app"], cwd=proj).stdout.strip()
+        cid = compose(proj, "ps", "-q", "app").stdout.strip()
         r = sh(["docker", "exec", cid] + cmd)
         return r.returncode, r.stdout.strip()
 
+    def memory_limit():
+        cid = compose(proj, "ps", "-q", "app").stdout.strip()
+        return int(sh(["docker", "inspect", "--format",
+                       "{{.HostConfig.Memory}}", cid]).stdout.strip())
+
     try:
-        r = sh(["docker", "compose", "up", "-d"], cwd=proj)
+        r = compose(proj, "up", "-d")
         assert r.returncode == 0, r.stderr
         try:
             app = open_panel(docs)
@@ -110,6 +117,21 @@ def main():
         assert "Read-Only (inherited)" in app.lbl_status.cget("text")
         assert str(app.btn_remove.cget("state")) == "disabled"
         T.ok("status line reflects the real container state")
+
+        # ── two windows: the older one must not put ITS RAM limit back ──
+        older = open_panel(code)                 # shows 2 GB
+        newer = open_panel(code)
+        newer._ram_increase()                    # 2 GB -> 3 GB
+        newer._on_apply()
+        assert memory_limit() == 3 * ds.GIB
+        older.dropdown_mount.set("Read-Write")   # only the folder is changed
+        older._on_apply()
+        assert exec_in(["touch", "/code/x"])[0] == 0
+        (code / "x").unlink()
+        assert memory_limit() == 3 * ds.GIB, \
+            "the older window reset the RAM limit"
+        assert exec_in(["ls", "-A", "/documents"]) == (0, "")
+        T.ok("an older window leaves the RAM limit of a newer one alone")
 
         # ── unmask, then reset ──
         app = open_panel(docs)
@@ -171,7 +193,8 @@ def main():
         assert exec_in(["cat", "/documents/doc.txt"]) == (0, "doc-content")
         T.ok("look-alike override: asked, set aside, given back by the reset")
 
-        assert errors == [], errors
+        # every change above ended the way it was asked for
+        assert errors == [] and warnings == [], (errors, warnings)
         print(f"\nALL {T.passed} GUI+DOCKER TESTS PASSED")
         return 0
     finally:
@@ -180,7 +203,8 @@ def main():
                 app.destroy()
             except Exception:
                 pass
-        sh(["docker", "compose", "down", "-v", "-t", "1"], cwd=proj)
+        compose(proj, "down", "-v", "-t", "1")
+        remove_project(proj.name)
         cleanup()
 
 
