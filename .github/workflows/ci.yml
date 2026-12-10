@@ -7,13 +7,20 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     env:
       DOCKER_SHELL_TESTS_STRICT: "1"   # a skipped suite fails the job
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.12"]
+        include:
+          # Python 3.9 is the oldest supported version. setup-python has no
+          # build of it for the newest runner image (Ubuntu 26.04), so it
+          # runs on the last image that has one.
+          - python-version: "3.9"
+            os: ubuntu-24.04
+          - python-version: "3.12"
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
 
