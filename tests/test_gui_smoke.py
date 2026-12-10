@@ -7,6 +7,7 @@ Headless:  xvfb-run -a python3 tests/test_gui_smoke.py
 """
 
 import sys
+import time
 from pathlib import Path
 
 from _common import SANDBOX, Counter, cleanup, skip
@@ -177,6 +178,19 @@ def main():
         container = backend.scan_containers()[1]     # of project "twin"
         mib, gib = ds.MIB, ds.GIB
 
+        # A panel looks at the project 150 ms after it opens (orphaned and
+        # writable masks). When that timer is due depends on the speed of
+        # the machine, so the check only takes effect here when the test
+        # asks for it; that a panel does schedule it is checked below.
+        health = {"on": False, "calls": 0}
+        check_health = app._check_health
+
+        def gated_health(shown):
+            health["calls"] += 1
+            if health["on"]:
+                check_health(shown)
+        app._check_health = gated_health
+
         def show(st):
             backend.status = st
             backend.calls.clear()
@@ -189,6 +203,11 @@ def main():
         # ── read-write folder, 512 MB limit, one hidden subfolder ──
         show(status("rw", memory_bytes=512 * mib, memory_gb=1,
                     hidden_subfolders=1))
+        deadline = time.monotonic() + 10
+        while not health["calls"] and time.monotonic() < deadline:
+            app.update()
+            time.sleep(0.01)
+        assert health["calls"], "the panel did not schedule its health check"
         text = app.lbl_status.cget("text")
         assert "512 MB" in text and "Read-Write (1 subfolder(s) hidden)" in text, text
         assert app.dropdown_mount.get() == "Read-Write"
@@ -341,6 +360,7 @@ def main():
         assert "Hidden (masked) (2 mount points)" in app.lbl_status.cget("text")
         backend.writable = {"app": ["/data"]}
         asked.clear()
+        health["on"] = True
         app._check_health(container)
         assert backend.calls == [("harden",), ("apply",)], backend.calls
         assert len(asked) == 1 and "app: /data" in asked[0][1]
@@ -348,6 +368,7 @@ def main():
         asked.clear()
         app._check_health(container)              # asked once per window
         assert asked == []
+        health["on"] = False
         backend.writable = {}
         T.ok("writable masks are offered for repair; mount points are shown")
 
